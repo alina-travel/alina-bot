@@ -235,7 +235,7 @@ async def h_name(update, context):
 
 async def h_stars(update, context):
     context.user_data["h"]["stars"] = clean(update.message.text)
-   await update.message.reply_text("Ссылка? Если нет — «-»")
+    await update.message.reply_text("Ссылка? Если нет — «-»")
     return H_URL
 
 
