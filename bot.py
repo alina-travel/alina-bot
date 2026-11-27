@@ -168,7 +168,9 @@ async def cancel(update, context):
     await update.message.reply_text("Отменила. Что дальше?", reply_markup=MAIN_KB)
     return ConversationHandler.END
 
-nav_exit
+async def nav_exit(update, context):
+    await menu(update, context)
+    return ConversationHandler.END
 
 
 async def menu(update, context):
