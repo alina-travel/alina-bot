@@ -276,7 +276,7 @@ async def h_tags(update, context):
     con.execute(
         "INSERT INTO hotels(resort,name,stars,price,nights,url,note,tags,created) "
         "VALUES(?,?,?,?,?,?,?,?,?)",
-        (h["resort"], h["name"], h["stars"], h["price"], h["nights"], h["url"],
+         (h["resort"], h["name"], h["stars"], h.get("price", 0), h.get("nights", 0), h["url"],
          h["note"], ", ".join(chosen), datetime.now().isoformat(timespec="seconds")))
     con.commit()
     con.close()
