@@ -168,6 +168,8 @@ async def cancel(update, context):
     await update.message.reply_text("Отменила. Что дальше?", reply_markup=MAIN_KB)
     return ConversationHandler.END
 
+nav_exit
+
 
 async def menu(update, context):
     if not await guard(update):
@@ -618,7 +620,12 @@ def main():
         log.warning("Папка /data не найдена — база во временном файле, при пересборке может стереться")
     app = Application.builder().token(TOKEN).build()
 
-    m_text = filters.TEXT & ~filters.COMMAND
+    NAV = ("^(◀️ Меню|🏨 Отели|👥 Клиенты|⏰ Напоминалки|➕ Добавить отель|"
+           "➕ Добавить клиента|➕ Добавить напоминание|📋 Все отели|"
+           "📋 Все клиенты|📋 Напоминания|🔍 Поиск)$")
+    m_text = filters.TEXT & ~filters.COMMAND & ~filters.Regex(NAV)
+    FALLBACKS = [CommandHandler("cancel", cancel),
+                 MessageHandler(filters.Regex(NAV), nav_exit)].TEXT & ~filters.COMMAND
 
     conv_h = ConversationHandler(
         entry_points=[MessageHandler(filters.Regex("^➕ Добавить отель$"), h_start)],
@@ -659,8 +666,7 @@ def main():
             C_CONTACT: [MessageHandler(m_text, c_contact)],
             C_NOTE: [MessageHandler(m_text, c_note)],
         },
-        fallbacks=[CommandHandler("cancel", cancel),
-                   MessageHandler(filters.Regex("^◀️ Меню$"), cancel)],
+        fallbacks=FALLBACKS,
     )
     conv_r = ConversationHandler(
         entry_points=[MessageHandler(filters.Regex("^➕ Добавить напоминание$"), r_start)],
@@ -671,8 +677,7 @@ def main():
             R_CLIENT: [MessageHandler(m_text, r_client)],
             R_NOTE: [MessageHandler(m_text, r_note)],
         },
-        fallbacks=[CommandHandler("cancel", cancel),
-                   MessageHandler(filters.Regex("^◀️ Меню$"), cancel)],
+          fallbacks=FALLBACKS,
     )
 
     app.add_handler(CommandHandler("start", start))
