@@ -622,15 +622,13 @@ def main():
         log.warning("Папка /data не найдена — база во временном файле, при пересборке может стереться")
     app = Application.builder().token(TOKEN).build()
 
-    NAV = ("^(◀️ Меню|🏨 Отели|👥 Клиенты|⏰ Напоминалки|➕ Добавить отель|"
-   ALLBACKS = [CommandHandler("cancel", cancel),
+   NAV = "Меню|Отели|Клиенты|Напоминалки|Поиск|Добавить отель"
+FALLBACKS = [CommandHandler("cancel", cancel),
              MessageHandler(filters.Regex(NAV) & filters.TEXT & ~filters.COMMAND, nav_exit)]
-    FALLBACKS = [CommandHandler("cancel", cancel),
-                 MessageHandler(filters.Regex(NAV), nav_exit)].TEXT & ~filters.COMMAND
-
-    conv_h = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("^➕ Добавить отель$"), h_start)],
-        states={
+conv_h = ConversationHandler(
+    entry_points=[MessageHandler(filters.Regex("^➕ Добавить отель$"), h_start)],
+    states={
+    
             H_RESORT: [MessageHandler(m_text, h_resort)],
             H_NAME: [MessageHandler(m_text, h_name)],
             H_STARS: [MessageHandler(m_text, h_stars)],
