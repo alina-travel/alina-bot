@@ -623,9 +623,8 @@ def main():
     app = Application.builder().token(TOKEN).build()
 
     NAV = ("^(◀️ Меню|🏨 Отели|👥 Клиенты|⏰ Напоминалки|➕ Добавить отель|"
-           "➕ Добавить клиента|➕ Добавить напоминание|📋 Все отели|"
-           "📋 Все клиенты|📋 Напоминания|🔍 Поиск)$")
-    m_text = filters.TEXT & ~filters.COMMAND & ~filters.Regex(NAV)
+   ALLBACKS = [CommandHandler("cancel", cancel),
+             MessageHandler(filters.Regex(NAV) & filters.TEXT & ~filters.COMMAND, nav_exit)]
     FALLBACKS = [CommandHandler("cancel", cancel),
                  MessageHandler(filters.Regex(NAV), nav_exit)].TEXT & ~filters.COMMAND
 
