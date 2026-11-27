@@ -32,12 +32,17 @@ CLIENT_KB = ReplyKeyboardMarkup(
     [["➕ Добавить клиента", "📋 Все клиенты"], ["◀️ Меню"]], resize_keyboard=True)
 REM_KB = ReplyKeyboardMarkup(
     [["➕ Добавить напоминание", "📋 Напоминания"], ["◀️ Меню"]], resize_keyboard=True)
+CANCEL_KB = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 
 (H_RESORT, H_NAME, H_STARS, H_PRICE, H_NIGHTS, H_URL, H_NOTE, H_TAGS) = range(8)
 (C_NAME, C_DEP, C_DEPT, C_ARR, C_ARRT, C_CHIN, C_CHINT, C_CHOUT,
  C_HOTEL, C_TRANS, C_PAID, C_DUE, C_CONTACT, C_NOTE) = range(20, 34)
 (R_WHAT, R_DATE, R_TIME, R_CLIENT, R_NOTE) = range(40, 45)
 (S_Q,) = (50,)
+
+# ловим кнопки по словам, без эмодзи — тогда смена эмодзи ничего не ломает
+NAV_RE = r"(Меню|Отели|Клиенты|Напоминалки)"
+m_text = filters.TEXT & ~filters.COMMAND
 
 
 def db():
@@ -146,6 +151,10 @@ async def guard(update):
     return False
 
 
+async def ask(update, text):
+    await update.message.reply_text(text, reply_markup=CANCEL_KB)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update):
         return
@@ -168,24 +177,31 @@ async def cancel(update, context):
     await update.message.reply_text("Отменила. Что дальше?", reply_markup=MAIN_KB)
     return ConversationHandler.END
 
+
 async def nav_exit(update, context):
     await menu(update, context)
     return ConversationHandler.END
 
 
+def nav_handler():
+    return MessageHandler(filters.Regex(NAV_RE), nav_exit)
+
+
 async def menu(update, context):
     if not await guard(update):
         return
-    t = update.message.text
-    if t == "🏨 Отели":
+    t = (update.message.text or "")
+    if "Отели" in t:
         await hotels_list(update)
-    elif t == "👥 Клиенты":
+    elif "Клиент" in t:
         await clients_list(update)
-    elif t == "⏰ Напоминалки":
+    elif "Напоминал" in t:
         await reminders_list(update)
     else:
         await start(update, context)
 
+
+# ---------- ОТЕЛИ ----------
 
 def hotel_card(r):
     parts = [f"🏨 <b>{r['resort'] or '—'} — {r['name'] or '—'}</b>"]
@@ -220,52 +236,40 @@ async def hotels_list(update: Update, context=None):
 
 async def h_start(update, context):
     context.user_data["h"] = {}
-    await update.message.reply_text("Курорт? (Ката, Кемер, Пхукет…)",
-                                    reply_markup=ReplyKeyboardRemove())
+    await ask(update, "Курорт? (Ката, Кемер, Пхукет…)\n\nВыйти можно кнопкой «❌ Отмена».")
     return H_RESORT
 
 
 async def h_resort(update, context):
     context.user_data["h"]["resort"] = update.message.text.strip()
-    await update.message.reply_text("Название отеля?")
+    await ask(update, "Название отеля?")
     return H_NAME
 
 
 async def h_name(update, context):
     context.user_data["h"]["name"] = update.message.text.strip()
-    await update.message.reply_text("Звёзд? (4) Если не знаешь — «-»")
+    await ask(update, "Звёзд? (4) Если не знаешь — «-»")
     return H_STARS
 
 
 async def h_stars(update, context):
     context.user_data["h"]["stars"] = clean(update.message.text)
-    await update.message.reply_text("Ссылка? Если нет — «-»")
-    return H_URL
-
-
-async def h_price(update, context):
-    context.user_data["h"]["price"] = clean(update.message.text)
-    await update.message.reply_text("Сколько ночей?")
-    return H_NIGHTS
-
-
-async def h_nights(update, context):
-    context.user_data["h"]["nights"] = clean(update.message.text)
-    await update.message.reply_text("Ссылка? Если нет — «-»")
+    await ask(update, "Ссылка на отель? Если нет — «-»")
     return H_URL
 
 
 async def h_url(update, context):
     context.user_data["h"]["url"] = clean(update.message.text)
-    await update.message.reply_text("Твоя заметка? (бассейн в тени, рядом рынок, шумно)")
+    await ask(update, "Твоя заметка? (бассейн в тени, рядом рынок, шумно)")
     return H_NOTE
 
 
 async def h_note(update, context):
     context.user_data["h"]["note"] = clean(update.message.text)
     tags = "\n".join(f"{i}. {t}" for i, t in enumerate(TAGS, 1))
-    await update.message.reply_text(
-        "Категории — номера через запятую (например: 9, 10, 7).\nЕсли ничего — «-».\n\n" + tags)
+    await ask(update,
+              "Категории — номера через запятую (например: 9, 10, 7).\n"
+              "Если ничего — «-».\n\n" + tags)
     return H_TAGS
 
 
@@ -280,8 +284,9 @@ async def h_tags(update, context):
     con.execute(
         "INSERT INTO hotels(resort,name,stars,price,nights,url,note,tags,created) "
         "VALUES(?,?,?,?,?,?,?,?,?)",
-         (h["resort"], h["name"], h["stars"], h.get("price", 0), h.get("nights", 0), h["url"],
-         h["note"], ", ".join(chosen), datetime.now().isoformat(timespec="seconds")))
+        (h["resort"], h["name"], h["stars"], h.get("price", ""), h.get("nights", ""),
+         h["url"], h["note"], ", ".join(chosen),
+         datetime.now().isoformat(timespec="seconds")))
     con.commit()
     con.close()
     await update.message.reply_text(
@@ -292,10 +297,10 @@ async def h_tags(update, context):
     return ConversationHandler.END
 
 
+# ---------- ПОИСК ----------
+
 async def s_start(update, context):
-    await update.message.reply_text(
-        "Что ищем? Можно несколько слов: «Ката тихий» или «Кемер бассейн»",
-        reply_markup=ReplyKeyboardRemove())
+    await ask(update, "Что ищем? Можно несколько слов: «Ката тихий» или «Кемер бассейн»")
     return S_Q
 
 
@@ -324,6 +329,8 @@ async def s_query(update, context):
     return ConversationHandler.END
 
 
+# ---------- КЛИЕНТЫ ----------
+
 def client_card(r):
     parts = [f"👥 <b>{r['name'] or '—'}</b>"]
     d = days_to(r["dep"])
@@ -337,7 +344,8 @@ def client_card(r):
     ride = f"✈️ {fmt_date(r['dep'])} {r['dep_time'] or ''} → {fmt_date(r['arr'])} {r['arr_time'] or ''}"
     parts.append(ride.replace("  ", " ").strip())
     if r["checkin"] or r["checkout"]:
-        stay = f"🏨 Заселение {fmt_date(r['checkin'])} {r['checkin_time'] or ''} · выезд {fmt_date(r['checkout'])}"
+        stay = (f"🏨 Заселение {fmt_date(r['checkin'])} {r['checkin_time'] or ''}"
+                f" · выезд {fmt_date(r['checkout'])}")
         parts.append(stay.replace("  ", " ").strip())
     if r["hotel"]:
         parts.append(f"🏩 {r['hotel']}")
@@ -355,8 +363,8 @@ def client_card(r):
 async def clients_list(update: Update, context=None):
     con = db()
     rows = con.execute(
-        "SELECT * FROM clients ORDER BY CASE WHEN dep IS NULL OR dep='' THEN 1 ELSE 0 END, dep LIMIT 30"
-    ).fetchall()
+        "SELECT * FROM clients ORDER BY CASE WHEN dep IS NULL OR dep='' THEN 1 ELSE 0 END,"
+        " dep LIMIT 30").fetchall()
     con.close()
     if not rows:
         await update.message.reply_text(
@@ -369,121 +377,125 @@ async def clients_list(update: Update, context=None):
 
 async def c_start(update, context):
     context.user_data["c"] = {}
-    await update.message.reply_text("Имя клиента?", reply_markup=ReplyKeyboardRemove())
+    await ask(update, "Имя клиента?")
     return C_NAME
 
 
 async def c_name(update, context):
     context.user_data["c"]["name"] = update.message.text.strip()
-    await update.message.reply_text("Дата вылета? (10.02 или 10.02.2027)")
+    await ask(update, "Дата вылета? (10.02 или 10.02.2027)")
     return C_DEP
 
 
 async def c_dep(update, context):
     d = parse_date(update.message.text)
     if not d:
-        await update.message.reply_text("Не разобрала дату. Напиши как 10.02 или 10.02.2027")
+        await ask(update, "Не разобрала дату. Напиши как 10.02 или 10.02.2027")
         return C_DEP
     context.user_data["c"]["dep"] = d.isoformat()
-    await update.message.reply_text("Время вылета? (04:30) Если не знаешь — «-»")
+    await ask(update, "Время вылета? (04:30) Если не знаешь — «-»")
     return C_DEPT
 
 
 async def c_dept(update, context):
     context.user_data["c"]["dep_time"] = parse_time(clean(update.message.text))
-    await update.message.reply_text("Дата прилёта? (11.02)")
+    await ask(update, "Дата прилёта? (11.02)")
     return C_ARR
 
 
 async def c_arr(update, context):
     d = parse_date(update.message.text)
     if not d:
-        await update.message.reply_text("Не разобрала. Напиши как 11.02")
+        await ask(update, "Не разобрала. Напиши как 11.02")
         return C_ARR
     context.user_data["c"]["arr"] = d.isoformat()
-    await update.message.reply_text("Время прилёта? (-)")
+    await ask(update, "Время прилёта? (-)")
     return C_ARRT
 
 
 async def c_arrt(update, context):
     context.user_data["c"]["arr_time"] = parse_time(clean(update.message.text))
-    await update.message.reply_text("Дата заселения в отель? (11.02)")
+    await ask(update, "Дата заселения в отель? (11.02)")
     return C_CHIN
 
 
 async def c_chin(update, context):
     d = parse_date(update.message.text)
     if not d:
-        await update.message.reply_text("Не разобрала. Напиши как 11.02")
+        await ask(update, "Не разобрала. Напиши как 11.02")
         return C_CHIN
     context.user_data["c"]["checkin"] = d.isoformat()
-    await update.message.reply_text("Во сколько заселение? (14:00 или «-»)")
+    await ask(update, "Во сколько заселение? (14:00 или «-»)")
     return C_CHINT
 
 
 async def c_chint(update, context):
     context.user_data["c"]["checkin_time"] = parse_time(clean(update.message.text))
-    await update.message.reply_text("Дата выселения? (24.02)")
+    await ask(update, "Дата выселения? (24.02)")
     return C_CHOUT
 
 
 async def c_chout(update, context):
     d = parse_date(update.message.text)
     if not d:
-        await update.message.reply_text("Не разобрала. Напиши как 24.02")
+        await ask(update, "Не разобрала. Напиши как 24.02")
         return C_CHOUT
     context.user_data["c"]["checkout"] = d.isoformat()
-    await update.message.reply_text("Отель? (Ката, Kata Sea Breeze)")
+    await ask(update, "Отель? (Ката, Kata Sea Breeze)")
     return C_HOTEL
 
 
 async def c_hotel(update, context):
     context.user_data["c"]["hotel"] = clean(update.message.text)
-    await update.message.reply_text("Трансфер: групповой / индивидуальный / нет")
+    await ask(update, "Трансфер: групповой / индивидуальный / нет")
     return C_TRANS
 
 
 async def c_trans(update, context):
     context.user_data["c"]["transfer"] = clean(update.message.text)
-    await update.message.reply_text("Оплачено? (30 000 или «-»)")
+    await ask(update, "Оплачено? (30 000 или «-»)")
     return C_PAID
 
 
 async def c_paid(update, context):
     context.user_data["c"]["paid"] = clean(update.message.text)
-    await update.message.reply_text("Осталось доплатить? (38 000 или «-»)")
+    await ask(update, "Осталось доплатить? (38 000 или «-»)")
     return C_DUE
 
 
 async def c_due(update, context):
     context.user_data["c"]["due"] = clean(update.message.text)
-    await update.message.reply_text("Связь — телефон и ник? (+7 900… @irina)")
+    await ask(update, "Связь — телефон и ник? (+7 900… @irina)")
     return C_CONTACT
 
 
 async def c_contact(update, context):
     context.user_data["c"]["contact"] = clean(update.message.text)
-    await update.message.reply_text("Заметка? (боится летать, просила место у окна)")
+    await ask(update, "Заметка? (боится летать, просила место у окна)")
     return C_NOTE
 
 
 async def c_note(update, context):
-    context.user_data["c"]["note"] = clean(update.message.text)
     c = context.user_data["c"]
+    c["note"] = clean(update.message.text)
     con = db()
-    con.execute(
+    cur = con.execute(
         "INSERT INTO clients(name,dep,dep_time,arr,arr_time,checkin,checkin_time,checkout,"
         "hotel,transfer,paid,due,contact,note,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (c["name"], c["dep"], c["dep_time"], c["arr"], c["arr_time"], c["checkin"],
          c["checkin_time"], c["checkout"], c["hotel"], c["transfer"], c["paid"],
-         c["due"], c["contact"], c["note"], datetime.now().isoformat(timespec="seconds")))
+         c["due"], c["contact"], c["note"],
+         datetime.now().isoformat(timespec="seconds")))
+    row = con.execute("SELECT * FROM clients WHERE id=?", (cur.lastrowid,)).fetchone()
     con.commit()
     con.close()
     await update.message.reply_text(
-        "Клиент сохранён ✅\n\n" + client_card(c),
+        "Клиент сохранён ✅\n\n" + client_card(row),
         reply_markup=CLIENT_KB, parse_mode="HTML")
     return ConversationHandler.END
 
+
+# ---------- НАПОМИНАЛКИ ----------
 
 async def reminders_list(update: Update, context=None):
     con = db()
@@ -508,34 +520,34 @@ async def reminders_list(update: Update, context=None):
 
 async def r_start(update, context):
     context.user_data["r"] = {}
-    await update.message.reply_text("Что сделать? (позвонить Ирине, доплата)",
-                                    reply_markup=ReplyKeyboardRemove())
+    await ask(update, "Что сделать? (позвонить Ирине, доплата)")
     return R_WHAT
 
 
 async def r_what(update, context):
     context.user_data["r"]["what"] = update.message.text.strip()
-    await update.message.reply_text("Когда? Дата (15.12)")
+    await ask(update, "Когда? Дата (15.12)")
     return R_DATE
 
 
 async def r_date(update, context):
     d = parse_date(update.message.text)
     if not d:
-        await update.message.reply_text("Не разобрала дату. Напиши как 15.12")
+        await ask(update, "Не разобрала дату. Напиши как 15.12")
         return R_DATE
     context.user_data["r"]["rdate"] = d.isoformat()
-    await update.message.reply_text("Во сколько? (11:00 или «-»)")
+    await ask(update, "Во сколько? (11:00 или «-»)")
     return R_TIME
 
 
 async def r_time(update, context):
     context.user_data["r"]["rtime"] = parse_time(clean(update.message.text))
     con = db()
-    names = [row["name"] for row in con.execute("SELECT name FROM clients ORDER BY name").fetchall()]
+    names = [row["name"] for row in
+             con.execute("SELECT name FROM clients ORDER BY name").fetchall()]
     con.close()
     hint = ("Клиенты в базе: " + ", ".join(names)) if names else "Клиентов в базе пока нет"
-    await update.message.reply_text(f"Кому? Имя клиента или «-».\n\n{hint}")
+    await ask(update, f"Кому? Имя клиента или «-».\n\n{hint}")
     return R_CLIENT
 
 
@@ -552,16 +564,17 @@ async def r_client(update, context):
             contact = row["contact"] or ""
     context.user_data["r"]["client"] = name
     context.user_data["r"]["contact"] = contact
-    await update.message.reply_text("Заметка — зачем звоню? (или «-»)")
+    await ask(update, "Заметка — зачем звоню? (или «-»)")
     return R_NOTE
 
 
 async def r_note(update, context):
     r = context.user_data["r"]
     con = db()
-    con.execute("INSERT INTO reminders(what,rdate,rtime,client,contact,note) VALUES(?,?,?,?,?,?)",
-                (r["what"], r["rdate"], r["rtime"], r["client"], r["contact"],
-                 clean(update.message.text)))
+    con.execute(
+        "INSERT INTO reminders(what,rdate,rtime,client,contact,note) VALUES(?,?,?,?,?,?)",
+        (r["what"], r["rdate"], r["rtime"], r["client"], r["contact"],
+         clean(update.message.text)))
     con.commit()
     con.close()
     await update.message.reply_text(
@@ -569,6 +582,8 @@ async def r_note(update, context):
         reply_markup=REM_KB)
     return ConversationHandler.END
 
+
+# ---------- РАССЫЛКИ ----------
 
 async def daily_check(context: ContextTypes.DEFAULT_TYPE):
     chat = int(get_setting("chat_id") or 0)
@@ -591,6 +606,7 @@ async def daily_check(context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             log.warning("reminder send failed: %s", e)
         con.execute("UPDATE reminders SET done=1 WHERE id=?", (r["id"],))
+
     tomorrow = (today + timedelta(days=1)).isoformat()
     days3 = (today + timedelta(days=3)).isoformat()
     for c in con.execute("SELECT * FROM clients WHERE dep=?", (tomorrow,)).fetchall():
@@ -619,81 +635,78 @@ def main():
     init_db()
     log.info("База: %s", DB)
     if not HAS_VOLUME:
-        log.warning("Папка /data не найдена — база во временном файле, при пересборке может стереться")
+        log.warning("Папка /data не найдена — база во временном файле, "
+                    "при пересборке может стереться")
     app = Application.builder().token(TOKEN).build()
 
-   NAV = "Меню|Отели|Клиенты|Напоминалки|Поиск|Добавить отель"
-FALLBACKS = [CommandHandler("cancel", cancel),
-             MessageHandler(filters.Regex(NAV) & filters.TEXT & ~filters.COMMAND, nav_exit)]
-conv_h = ConversationHandler(
-    entry_points=[MessageHandler(filters.Regex("^➕ Добавить отель$"), h_start)],
-    states={
-    
-            H_RESORT: [MessageHandler(m_text, h_resort)],
-            H_NAME: [MessageHandler(m_text, h_name)],
-            H_STARS: [MessageHandler(m_text, h_stars)],
-            H_PRICE: [MessageHandler(m_text, h_price)],
-            H_NIGHTS: [MessageHandler(m_text, h_nights)],
-            H_URL: [MessageHandler(m_text, h_url)],
-            H_NOTE: [MessageHandler(m_text, h_note)],
-            H_TAGS: [MessageHandler(m_text, h_tags)],
+    FALLBACKS = [CommandHandler("cancel", cancel),
+                 MessageHandler(filters.Regex(r"Отмена"), cancel)]
+
+    conv_h = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex(r"Добавить\s+отель"), h_start)],
+        states={
+            H_RESORT: [nav_handler(), MessageHandler(m_text, h_resort)],
+            H_NAME: [nav_handler(), MessageHandler(m_text, h_name)],
+            H_STARS: [nav_handler(), MessageHandler(m_text, h_stars)],
+            H_URL: [nav_handler(), MessageHandler(m_text, h_url)],
+            H_NOTE: [nav_handler(), MessageHandler(m_text, h_note)],
+            H_TAGS: [nav_handler(), MessageHandler(m_text, h_tags)],
         },
-        fallbacks=[CommandHandler("cancel", cancel),
-                   MessageHandler(filters.Regex("^◀️ Меню$"), cancel)],
+        fallbacks=FALLBACKS,
     )
     conv_s = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("^🔍 Поиск$"), s_start)],
-        states={S_Q: [MessageHandler(m_text, s_query)]},
-        fallbacks=[CommandHandler("cancel", cancel),
-                   MessageHandler(filters.Regex("^◀️ Меню$"), cancel)],
+        entry_points=[MessageHandler(filters.Regex(r"Поиск"), s_start)],
+        states={S_Q: [nav_handler(), MessageHandler(m_text, s_query)]},
+        fallbacks=FALLBACKS,
     )
     conv_c = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("^➕ Добавить клиента$"), c_start)],
+        entry_points=[MessageHandler(filters.Regex(r"Добавить\s+клиента"), c_start)],
         states={
-            C_NAME: [MessageHandler(m_text, c_name)],
-            C_DEP: [MessageHandler(m_text, c_dep)],
-            C_DEPT: [MessageHandler(m_text, c_dept)],
-            C_ARR: [MessageHandler(m_text, c_arr)],
-            C_ARRT: [MessageHandler(m_text, c_arrt)],
-            C_CHIN: [MessageHandler(m_text, c_chin)],
-            C_CHINT: [MessageHandler(m_text, c_chint)],
-            C_CHOUT: [MessageHandler(m_text, c_chout)],
-            C_HOTEL: [MessageHandler(m_text, c_hotel)],
-            C_TRANS: [MessageHandler(m_text, c_trans)],
-            C_PAID: [MessageHandler(m_text, c_paid)],
-            C_DUE: [MessageHandler(m_text, c_due)],
-            C_CONTACT: [MessageHandler(m_text, c_contact)],
-            C_NOTE: [MessageHandler(m_text, c_note)],
+            C_NAME: [nav_handler(), MessageHandler(m_text, c_name)],
+            C_DEP: [nav_handler(), MessageHandler(m_text, c_dep)],
+            C_DEPT: [nav_handler(), MessageHandler(m_text, c_dept)],
+            C_ARR: [nav_handler(), MessageHandler(m_text, c_arr)],
+            C_ARRT: [nav_handler(), MessageHandler(m_text, c_arrt)],
+            C_CHIN: [nav_handler(), MessageHandler(m_text, c_chin)],
+            C_CHINT: [nav_handler(), MessageHandler(m_text, c_chint)],
+            C_CHOUT: [nav_handler(), MessageHandler(m_text, c_chout)],
+            C_HOTEL: [nav_handler(), MessageHandler(m_text, c_hotel)],
+            C_TRANS: [nav_handler(), MessageHandler(m_text, c_trans)],
+            C_PAID: [nav_handler(), MessageHandler(m_text, c_paid)],
+            C_DUE: [nav_handler(), MessageHandler(m_text, c_due)],
+            C_CONTACT: [nav_handler(), MessageHandler(m_text, c_contact)],
+            C_NOTE: [nav_handler(), MessageHandler(m_text, c_note)],
         },
         fallbacks=FALLBACKS,
     )
     conv_r = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("^➕ Добавить напоминание$"), r_start)],
+        entry_points=[MessageHandler(filters.Regex(r"Добавить\s+напоминание"), r_start)],
         states={
-            R_WHAT: [MessageHandler(m_text, r_what)],
-            R_DATE: [MessageHandler(m_text, r_date)],
-            R_TIME: [MessageHandler(m_text, r_time)],
-            R_CLIENT: [MessageHandler(m_text, r_client)],
-            R_NOTE: [MessageHandler(m_text, r_note)],
+            R_WHAT: [nav_handler(), MessageHandler(m_text, r_what)],
+            R_DATE: [nav_handler(), MessageHandler(m_text, r_date)],
+            R_TIME: [nav_handler(), MessageHandler(m_text, r_time)],
+            R_CLIENT: [nav_handler(), MessageHandler(m_text, r_client)],
+            R_NOTE: [nav_handler(), MessageHandler(m_text, r_note)],
         },
-          fallbacks=FALLBACKS,
+        fallbacks=FALLBACKS,
     )
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("id", whoami))
-    app.add_handler(MessageHandler(
-        filters.Regex("^(🏨 Отели|👥 Клиенты|⏰ Напоминалки|◀️ Меню)$"), menu))
-    app.add_handler(MessageHandler(filters.Regex("^📋 Все отели$"), hotels_list))
-    app.add_handler(MessageHandler(filters.Regex("^📋 Все клиенты$"), clients_list))
-    app.add_handler(MessageHandler(filters.Regex("^📋 Напоминания$"), reminders_list))
     app.add_handler(conv_h)
     app.add_handler(conv_s)
     app.add_handler(conv_c)
     app.add_handler(conv_r)
+    app.add_handler(MessageHandler(filters.Regex(r"Все\s+отели"), hotels_list))
+    app.add_handler(MessageHandler(filters.Regex(r"Все\s+клиенты"), clients_list))
+    app.add_handler(MessageHandler(filters.Regex(r"Напоминани"), reminders_list))
+    app.add_handler(MessageHandler(filters.Regex(NAV_RE), menu))
 
-    app.job_queue.run_daily(daily_check, time=dtime(hour=7, minute=0, tzinfo=timezone.utc))
+    if app.job_queue:
+        app.job_queue.run_daily(daily_check,
+                                time=dtime(hour=7, minute=0, tzinfo=timezone.utc))
     log.info("Бот запущен")
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
