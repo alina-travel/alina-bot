@@ -42,7 +42,7 @@ CANCEL_KB = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 
 # ловим кнопки по словам, без эмодзи — тогда смена эмодзи ничего не ломает
 NAV_RE = r"(Меню|Отели|Клиенты|Напоминалки)"
-m_text = filters.TEXT & ~filters.COMMAND
+m_text = filters.TEXT & ~filters.COMMAND & ~filters.Regex(r"Отмена")
 
 
 def db():
