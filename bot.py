@@ -92,8 +92,12 @@ def pick_free_models():
     pref = ("deepseek", "qwen", "llama-3.3-70b", "llama-4", "gpt-oss",
             "gemini", "glm", "mistral", "nemotron")
 
+    bad = ("reasoning", "-r1", "r1-", "qwq", "thinking", "magistral")
+
     def rank(i):
         s = (i or "").lower()
+        if any(b in s for b in bad):
+            return 90
         for n, k in enumerate(pref):
             if k in s:
                 return n
@@ -107,7 +111,7 @@ def pick_free_models():
 
 def ai_model_list():
     models = []
-    for m in [OPENROUTER_MODEL, "openrouter/free"] + pick_free_models()[:4]:
+    for m in [OPENROUTER_MODEL, "openrouter/free"] + pick_free_models()[:6]:
         if m and m not in models:
             models.append(m)
     return models
@@ -133,14 +137,33 @@ def _openrouter(messages, temperature=0.85):
             })
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+                raw = resp.read().decode("utf-8", "ignore")
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                log.warning("AI %s: не JSON: %s", model, raw[:200])
+                last = "некорректный ответ сервиса"
+                continue
+            if data.get("error"):
+                err = data["error"]
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                log.warning("AI %s error payload: %s", model, msg)
+                last = "ошибка модели: %s" % str(msg)[:120]
+                continue
             choices = data.get("choices") or []
-            text = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            msgobj = (choices[0].get("message") or {}) if choices else {}
+            content = msgobj.get("content")
+            if isinstance(content, list):
+                content = "".join(
+                    (p.get("text", "") if isinstance(p, dict) else str(p)) for p in content)
+            text = (content or "").strip()
             if text:
                 log.info("AI ok: %s", model)
                 return text
             last = "пустой ответ"
-            log.warning("AI %s: пустой ответ", model)
+            log.warning("AI %s: пустой ответ (finish=%s, reasoning=%s, raw=%s)",
+                        model, choices[0].get("finish_reason") if choices else None,
+                        bool(msgobj.get("reasoning")), raw[:200])
         except urllib.error.HTTPError as e:
             body = ""
             try:
