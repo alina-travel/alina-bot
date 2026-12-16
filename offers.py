@@ -3,7 +3,7 @@ import json
 import logging
 import re
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from html import unescape
 
@@ -21,7 +21,7 @@ DIRECTIONS = [
 ]
 
 TV_COUNTRIES = {1: "Египет", 2: "Таиланд", 4: "Турция", 8: "Мальдивы",
-                9: "ОАЭ", 12: "Шри-Ланка", 13: "Китай", 16: "Вьетнам"}
+                9: "ОАЭ", 12: "Шри-Ланка", 13: "Китай", 16: "Вьетнам", 28: "Сейшелы"}
 
 MONTHS = {"янв": 1, "фев": 2, "мар": 3, "апр": 4, "май": 5, "мая": 5, "июн": 6,
           "июл": 7, "авг": 8, "сен": 9, "окт": 10, "ноя": 11, "дек": 12}
@@ -93,7 +93,10 @@ def detect_direction(text):
 
 
 def _relevant(o):
-    if not o.get("price"):
+    price = o.get("price") or 0
+    if not price or price < 10000 or price > 1500000:
+        return False
+    if o.get("nights") and price / o["nights"] > 100000:
         return False
     if str(o.get("stars") or "") not in ALLOWED_STARS:
         return False
@@ -169,7 +172,15 @@ def tourvisor_hot(limit=60):
                 price=price, old_price=old, discount=pct, nights=int(nights_m.group(1)) if nights_m else 0,
                 adults=int(adults_m.group(1)) if adults_m else 2, meal=meal,
                 date_from=_month(opts) or "", url=url, text=loc + " " + opts))
-    return out[:limit]
+    # не отрезаем страны целиком: берём не больше limit предложений на страну
+    per_country = {}
+    kept = []
+    for o in out:
+        c = o.get("country") or ""
+        per_country[c] = per_country.get(c, 0) + 1
+        if per_country[c] <= max(6, limit // 4):
+            kept.append(o)
+    return kept
 
 
 # ---------------- Sletat.ru ----------------
@@ -228,14 +239,20 @@ def level_travel_hot():
 # ---------------- Telegram-каналы ----------------
 def tg_channels(channels):
     out = []
-    for ch in channels:
-        ch = ch.strip().lstrip("@")
-        if not ch:
-            continue
-        try:
-            h = fetch(f"https://t.me/s/{ch}", timeout=15)
-        except Exception as e:
-            log.warning("tg @%s: %s", ch, e)
+    names = [c.strip().lstrip("@") for c in channels if c.strip().lstrip("@")]
+    pages = {}
+    if names:
+        with ThreadPoolExecutor(max_workers=len(names)) as ex:
+            futs = {ex.submit(fetch, f"https://t.me/s/{ch}", 8): ch for ch in names}
+            for fut in as_completed(futs):
+                ch = futs[fut]
+                try:
+                    pages[ch] = fut.result()
+                except Exception as e:
+                    log.warning("tg @%s: %s", ch, e)
+    for ch in names:
+        h = pages.get(ch)
+        if not h:
             continue
         msgs = re.findall(
             r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', h, re.S)
@@ -348,3 +365,64 @@ def short_line(o):
                 (f" ({o['discount']}%)" if o["discount"] else ""))
     bits.append(f"[{o['source']}]")
     return " · ".join(bits)
+
+
+COUNTRIES = ["Турция", "Египет", "ОАЭ", "Вьетнам", "Таиланд", "Шри-Ланка",
+             "Индия", "Китай", "Мальдивы", "Сейшелы", "Маврикий"]
+COUNTRY_ALIASES = {"Гоа": "Индия", "Эмираты": "ОАЭ", "Хайнань": "Китай"}
+
+KIND_TITLES = {
+    "all": "все варианты",
+    "couple": "на двоих",
+    "solo": "на одного",
+    "family": "с детьми (2 взрослых + ребёнок до 12)",
+    "momkid": "мама с ребёнком до 12 лет",
+}
+
+
+def filter_offers(items, country=None, kind=None):
+    if country and country not in ("all", "top10"):
+        c = COUNTRY_ALIASES.get(country, country)
+        items = [o for o in items if (o.get("country") or "") == c]
+    return items
+
+
+def estimate(o, kind):
+    """Цена под запрос. base — стоимость тура на 2 взрослых.
+
+    Для одного / семьи точных цен в открытых лентах нет — даём оценку
+    по стандартной логике туроператоров (одноместное размещение дороже,
+    ребёнок дешевле взрослого) и помечаем как «≈ оценка».
+    """
+    adults = o.get("adults") or 2
+    kids = o.get("kids") or []
+    people = max(1, adults + len(kids))
+    base2 = round(o["price"] * 2 / people) if people != 2 else o["price"]
+
+    if kind == "solo":
+        total = round(base2 * 0.68)
+        label = "≈ оценка: 1 взрослый"
+        est = True
+    elif kind == "family":
+        total = round(base2 * 1.25)
+        label = "≈ оценка: 2 взр. + ребёнок до 12"
+        est = True
+    elif kind == "momkid":
+        total = round(base2 * 0.8)
+        label = "≈ оценка: мама + ребёнок до 12"
+        est = True
+    else:
+        total = base2
+        label = "на двоих"
+        est = False
+    return {"total": total, "per_person": round(total / (2 if kind in ("family", "couple", "all", None) else 1)),
+            "label": label, "estimate": est}
+
+
+def best_for(items, kind=None, n=5):
+    scored = []
+    for o in items:
+        e = estimate(o, kind)
+        scored.append((e["per_person"] or 10 ** 9, o, e))
+    scored.sort(key=lambda x: x[0])
+    return [(o, e) for _, o, e in scored[:n]]

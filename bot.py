@@ -3,10 +3,11 @@ import os, re, json, sqlite3, logging, asyncio, urllib.request, urllib.error
 from datetime import datetime, date, time as dtime, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
-from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from telegram import (Update, ReplyKeyboardMarkup, ReplyKeyboardRemove,
+                      InlineKeyboardMarkup, InlineKeyboardButton)
 from telegram.constants import ChatAction
-from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, ConversationHandler,
-                          MessageHandler, filters, ContextTypes)
+from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
+                          ConversationHandler, MessageHandler, filters, ContextTypes)
 import offers
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -943,7 +944,7 @@ async def daily_check(context: ContextTypes.DEFAULT_TYPE):
     con.commit()
     con.close()
 
-def _fmt_o(o, n=None):
+def _fmt_o(o, n=None, kind=None):
     bits = []
     head = (f"{o['stars']}* " if o.get("stars") else "") + (o.get("hotel") or "отель")
     bits.append(head.strip())
@@ -960,9 +961,14 @@ def _fmt_o(o, n=None):
             df = df[8:10] + "." + df[5:7]
         bits.append(df)
     ppl = (o.get("adults") or 2) + len(o.get("kids") or [])
-    price = f"{o['price']:,} ₽".replace(",", " ")
-    if ppl > 1 and o.get("per_person"):
-        price += f" на {ppl} ({o['per_person']:,} ₽/чел)".replace(",", " ")
+    base = f"{o['price']:,} ₽".replace(",", " ")
+    if kind and kind != "all":
+        e = offers.estimate(o, kind)
+        price = f"{e['total']:,} ₽".replace(",", " ") + f" {e['label']} (база: {base} на двоих)"
+    else:
+        price = base
+        if ppl > 1 and o.get("per_person"):
+            price += f" на {ppl} ({o['per_person']:,} ₽/чел)".replace(",", " ")
     if o.get("discount"):
         price += f" −{o['discount']}%"
     bits.append(price)
@@ -982,22 +988,38 @@ def _hash_tags(o):
     return " ".join(dict.fromkeys(tags.split()))
 
 
-def _manual_posts(a):
+def _pick_top(a, items, kind="all", n=3):
+    if kind and kind != "all":
+        return [o for o, _ in offers.best_for(items, kind, n)]
+    if a.get("cheapest_per_person"):
+        return a["cheapest_per_person"][:n]
+    return sorted(items, key=lambda x: x["per_night_person"] or 10 ** 9)[:n]
+
+
+def _price_line(o, kind):
+    e = offers.estimate(o, kind or "all")
+    total = f"{e['total']:,} ₽".replace(",", " ")
+    ppl = 2 if kind in ("family", "couple", "all", None) else 1
+    return f"{total} {e['label']} ({e['per_person']:,} ₽/чел)".replace(",", " ")
+
+
+def _manual_posts(a, items, kind="all", country="all"):
     """Готовые пост для TG, пост для Instagram и сценарий Reels без ИИ."""
-    top = (a.get("cheapest_per_person") or a.get("best_discount") or
-           [x for lst in a.get("by_direction", {}).values() for x in lst])[:2]
+    top = _pick_top(a, items, kind, 2)
     if not top:
         return ""
     o = top[0]
     loc = ", ".join(x for x in (o.get("country"), o.get("resort")) if x) or "море"
     stars = f"{o['stars']}* " if o.get("stars") else ""
-    ppl = (o.get("adults") or 2) + len(o.get("kids") or [])
-    pp = f" — {o['per_person']:,} ₽ с человека".replace(",", " ") if o.get("per_person") and ppl > 1 else ""
+    e = offers.estimate(o, kind or "all")
+    ppl = 2 if kind in ("family", "couple", "all", None) else 1
+    price_txt = f"{e['total']:,} ₽".replace(",", " ")
+    who = "" if e["label"] == "на двоих" else f" ({e['label']})"
     base = (f"{stars}{o['hotel']}, {loc}\n"
             f"{o.get('nights') or '?'} ночей, {o.get('meal') or 'питание по выбору'}, "
             f"выезд {str(o.get('date_from') or '')[:10]}\n"
-            f"💰 {o['price']:,} ₽ на {ppl}{pp}".replace(",", " ") +
-            (f" (скидка {o['discount']}%)" if o.get("discount") else "") +
+            f"💰 {price_txt}{who}" +
+            (f", скидка {o['discount']}%" if o.get("discount") else "") +
             f"\n🔗 {o.get('url') or ''}")
     ig = (f"Хочешь на море по цене кофе с собой? ☕️\n\n{base}\n\n"
           f"Мест мало — бронируй сразу, пока цена не улетела ✈️\n"
@@ -1006,41 +1028,68 @@ def _manual_posts(a):
           f"Пиши в личку — подберу и забронирую 💌\n"
           f"Билеты ищи здесь: https://www.aviasales.ru/?marker={AVIASALES_MARKER}")
     reels = (f"🎬 REELS (15–20 сек)\n"
-             f"Кадр 1 (0–3 с): красивый пляж/бассейн отеля — текст на экране: «Турция от {o['price']:,} ₽!»\n"
+             f"Кадр 1 (0–3 с): красивый пляж/бассейн отеля — текст на экране: «{loc} от {price_txt}!»\n"
              f"Кадр 2 (3–8 с): фото номера/отеля {stars}{o['hotel']} — текст: «{loc}, {o.get('nights') or '?'} ночей, {o.get('meal') or ''}»\n"
-             f"Кадр 3 (8–13 с): цена крупно — «{o['price']:,} ₽{' на ' + str(ppl) if ppl > 1 else ''}{', скидка ' + str(o['discount']) + '%' if o.get('discount') else ''}»\n"
+             f"Кадр 3 (8–13 с): цена крупно — «{price_txt}{who}{', скидка ' + str(o['discount']) + '%' if o.get('discount') else ''}»\n"
              f"Кадр 4 (13–18 с): ты или вид отеля — текст: «Пиши «хочу» в личку»\n"
-             f"Трек: трендовый летний, субтитры крупным шрифтом.").replace(",", " ")
+             f"Трек: трендовый летний, субтитры крупным шрифтом.")
     return "\n\n📱 INSTAGRAM\n" + ig + "\n\n✈️ TELEGRAM\n" + tg + "\n\n" + reels
 
 
-def _manual_digest(a, total):
+def _manual_digest(a, items, kind="all", country="all", total=0):
     """Детерминированная подборка, если ИИ недоступен."""
-    lines = [f"🔥 ВЫГОДНО СЕГОДНЯ · {today_local().strftime('%d.%m.%Y')}", ""]
-    lines.append("💸 Лучшие по цене за человека:")
-    for o in a["cheapest_per_person"][:3]:
-        lines.append(_fmt_o(o, 1))
-    if a["best_discount"]:
-        lines.append("\n🏷 Лучшие скидки:")
-        for o in a["best_discount"][:2]:
-            lines.append(_fmt_o(o, 1))
-    dirs = sorted(a["by_direction"].items(),
-                  key=lambda kv: kv[1][0]["per_night_person"] if kv[1] else 10 ** 9)[:4]
-    for d, lst in dirs:
-        lines.append(f"\n🌍 {d}:")
-        lines.append(_fmt_o(lst[0], 1))
-    lines.append("\n💡 ГДЕ ВЫГОДНЕЕ: цены указаны на двоих; на одного одноместное размещение "
-                 "обычно дороже на 30–50%, с детьми — уточняй возраст, скажу точную цену в личке.")
-    lines.append(f"\nВсего разобрала {total} предложений.")
-    return "\n".join(lines) + "\n" + _manual_posts(a)
+    title = offers.KIND_TITLES.get(kind or "all", "")
+    where = "" if country in ("all", "top10", None) else f" · {country}"
+    lines = [f"🔥 ВЫГОДНО СЕГОДНЯ · {today_local().strftime('%d.%m.%Y')}{where}", ""]
+    if kind and kind != "all":
+        lines.append(f"👥 Подборка: {title} (цены с пометкой «≈ оценка» — ориентир, точную скажу в личке)")
+    if not items:
+        lines.append("😔 По этому запросу сегодня ничего не нашлось — попробуй «Все направления».")
+        return "\n".join(lines)
+
+    if country == "top10":
+        lines.append("🌍 По одной лучшей на каждую страну:")
+        for c in offers.COUNTRIES:
+            cand = [o for o in items if o.get("country") == c]
+            if not cand:
+                continue
+            o = _pick_top(a, cand, kind, 1)[0]
+            lines.append(f"\n{c}:")
+            lines.append(_fmt_o(o, 1, kind))
+    else:
+        lines.append("💸 Лучшие по цене за человека:")
+        for o in _pick_top(a, items, kind, 3):
+            lines.append(_fmt_o(o, 1, kind))
+        disc = sorted([o for o in items if o.get("discount")],
+                      key=lambda o: -(o.get("discount") or 0))[:2]
+        if disc:
+            lines.append("\n🏷 Лучшие скидки:")
+            for o in disc:
+                lines.append(_fmt_o(o, 1, kind))
+        by_dir = {}
+        for o in items:
+            by_dir.setdefault(o.get("country") or "Другое", []).append(o)
+        dirs = sorted(by_dir.items(),
+                      key=lambda kv: min((x.get("per_night_person") or 10 ** 9) for x in kv[1]))[:5]
+        for d, lst in dirs:
+            lines.append(f"\n🌍 {d}:")
+            lines.append(_fmt_o(_pick_top(a, lst, kind, 1)[0], 1, kind))
+        lines.append("\n💡 ГДЕ ВЫГОДНЕЕ: цены в базах — на двоих. На одного одноместное размещение "
+                     "обычно дороже на 30–50%; с детьми — зависит от возраста ребёнка, "
+                     "поэтому «≈ оценка». Точный расчёт скажу в личке.")
+        lines.append(f"\nВсего разобрала {total or len(items)} предложений.")
+    return "\n".join(lines) + "\n" + _manual_posts(a, items, kind, country)
 
 
-DIGEST_PROMPT = """Ты — ассистент турагента Алины. Тебе дали реальные туры, собранные из агрегаторов (Турвизор, Слетать.ру, Level.Travel) и телеграм-каналов на сегодня. Вылет из Москвы.
+DIGEST_PROMPT = """Ты — ассистент турагента Алины. Тебе дали реальные туры, собранные из агрегаторов (Турвизор, Слетать.ру, Level.Travel) и телеграм-каналов на сегодня. Вылет из Москвы. Отели только 3–5*.
 Направления Алины: ОАЭ/Дубай, Хайнань, Турция (Анталья, Стамбул, Бодрум), Египет (Хургада, Шарм), Вьетнам (Нячанг, Фукуок), Таиланд (Пхукет, Самуи, Бангкок), Гоа, Шри-Ланка, Сейшелы, Мальдивы, Маврикий, Занзибар.
 
+Если в запросе указана страна или тип поездки (на одного / на двоих / с детьми / мама с ребёнком до 12) — подборка и посты должны быть строго про это.
+Цены в данных — на двоих взрослых. Для «на одного», «с детьми», «мама + ребёнок до 12» в данных уже посчитана оценка: помечай её словом «ориентировочно» и не выдавай за точную.
+
 Сделай так:
-1) Подборка «🔥 ВЫГОДНО СЕГОДНЯ» — 5–6 лучших вариантов: самый дешёвый по цене за человека, лучшая скидка, лучший по цене за ночь, если есть — семейный (с детьми) и вариант на одного/двоих. По каждому: отель и звёзды, курорт, даты/ночей, питание, цена и за кого (на 2 / на семью), цена за человека, ссылка. Ссылки бери ровно из данных, не выдумывай.
-2) Короткий вывод «Где выгоднее»: на одного, на двоих или на семью — на основе цен за человека; если данных на одного/семью нет, честно скажи «ориентировочно, уточнить в личке» и объясни почему (одноместное размещение дороже, дети часто со скидкой).
+1) Подборка «🔥 ВЫГОДНО СЕГОДНЯ» — 5–6 лучших вариантов: самый дешёвый, лучшая скидка и разные направления. По каждому: отель и звёзды, курорт, даты/ночей, питание, цена и за кого, цена за человека, ссылка. Ссылки бери ровно из данных, не выдумывай.
+2) Короткий вывод «💡 ГДЕ ВЫГОДНЕЕ»: на одного, на двоих или на семью — на основе цен за человека; если оценка — честно скажи «ориентировочно, уточнить в личке».
 3) Пост для TELEGRAM (400–700 знаков, 1–2 лучших варианта с ценами и ссылками, в конце призыв писать в личку; добавь ссылку https://www.aviasales.ru/?marker=__MARKER__).
 4) Пост для INSTAGRAM (700–1100 знаков, крючок в первой строке, 3–5 абзацев, пара эмодзи, призыв в личку/комменты, 8–10 хэштегов).
 5) Сценарий REELS: 4 кадра — что в кадре и текст на экране.
@@ -1074,19 +1123,28 @@ def _voice_hint():
     return ""
 
 
-async def make_digest():
+async def make_digest(kind="all", country="all"):
     """Собирает туры и генерирует подборку + посты. Возвращает (текст, инфо)."""
     offers_list, status = await asyncio.to_thread(offers.collect, TG_CHANNELS)
-    a = offers.analyse(offers_list)
     sources_info = ", ".join(f"{k}: {v}" for k, v in status.items())
     if not offers_list:
         return (f"😔 Сегодня не смогла собрать туры.\nИсточники: {sources_info}", sources_info)
+
+    items = offers.filter_offers(offers_list, country=country, kind=kind)
+    a = offers.analyse(items)
+    title = offers.KIND_TITLES.get(kind or "all", "")
+    where = "все направления" if country in ("all", None) else (
+        "10 стран (по одной лучшей на страну)" if country == "top10" else country)
+    head = f"Запрос: {where}; тип: {title}."
+    if not items:
+        return (f"😔 По запросу «{where} · {title}» сегодня предложений нет.\n"
+                f"Источники: {sources_info}", sources_info)
 
     pool, seen = [], set()
     candidates = (a["cheapest_per_person"] + a["best_discount"] +
                   [x for lst in a["by_direction"].values() for x in lst] +
                   a["family"] + a["solo"] + a["couple"] +
-                  sorted(offers_list, key=lambda x: x["per_night_person"] or 10 ** 9)[:10])
+                  sorted(items, key=lambda x: x["per_night_person"] or 10 ** 9)[:12])
     for o in candidates:
         key = (o["hotel"], o["price"])
         if key in seen:
@@ -1098,13 +1156,15 @@ async def make_digest():
     data_lines = []
     for i, o in enumerate(pool, 1):
         ppl = (o.get("adults") or 2) + len(o.get("kids") or [])
+        e = offers.estimate(o, kind)
         data_lines.append(
             f"{i}. {o['stars']}* {o['hotel']} | {o['country']}, {o['resort']} | "
             f"{o['nights']} ноч. | {o['meal']} | выезд {o['date_from']} | {o['price']} ₽ на {ppl} "
             f"({o['per_person']} ₽/чел, {o['per_night_person']} ₽/ночь/чел) | "
+            f"для запроса: {e['total']} ₽ {e['label']} | "
             f"скидка {o['discount']}% | {o['source']} | {o['url']}")
-    user_prompt = (f"Сегодня {today_local().strftime('%d.%m.%Y')}. "
-                   f"Собрано предложений: {len(offers_list)}.\n"
+    user_prompt = (f"Сегодня {today_local().strftime('%d.%m.%Y')}. {head}\n"
+                   f"Собрано предложений: {len(items)} (из {len(offers_list)} по всем направлениям).\n"
                    f"Источники: {sources_info}\n\nТуры:\n" + "\n".join(data_lines))
     voice = _voice_hint()
     sys_prompt = DIGEST_PROMPT.replace("__MARKER__", AVIASALES_MARKER)
@@ -1116,7 +1176,8 @@ async def make_digest():
         text = fix_links(text)
     except Exception as e:
         log.warning("digest ai error: %s", e)
-        text = _manual_digest(a, len(offers_list)) + f"\n\n(ИИ недоступен: {e})"
+        text = _manual_digest(a, items, kind, country, len(offers_list))
+        text += f"\n\n(ИИ недоступен: {e} — подборка собрана шаблоном)"
     return text, sources_info
 
 
@@ -1139,19 +1200,64 @@ def _split_for_tg(text, size=3800):
     return out
 
 
-async def send_digest(context_or_update, context=None):
+def digest_kb():
+    rows = [
+        [InlineKeyboardButton("👤 На одного", callback_data="dg|solo|all"),
+         InlineKeyboardButton("👫 На двоих", callback_data="dg|couple|all")],
+        [InlineKeyboardButton("👨‍👩‍👧 С детьми", callback_data="dg|family|all"),
+         InlineKeyboardButton("👩‍👧 Мама + ребёнок до 12", callback_data="dg|momkid|all")],
+        [InlineKeyboardButton("Турция", callback_data="dg|all|Турция"),
+         InlineKeyboardButton("Египет", callback_data="dg|all|Египет"),
+         InlineKeyboardButton("ОАЭ", callback_data="dg|all|ОАЭ")],
+        [InlineKeyboardButton("Вьетнам", callback_data="dg|all|Вьетнам"),
+         InlineKeyboardButton("Таиланд", callback_data="dg|all|Таиланд"),
+         InlineKeyboardButton("Шри-Ланка", callback_data="dg|all|Шри-Ланка")],
+        [InlineKeyboardButton("Гоа", callback_data="dg|all|Гоа"),
+         InlineKeyboardButton("Китай", callback_data="dg|all|Китай"),
+         InlineKeyboardButton("Мальдивы", callback_data="dg|all|Мальдивы")],
+        [InlineKeyboardButton("Сейшелы", callback_data="dg|all|Сейшелы"),
+         InlineKeyboardButton("Маврикий", callback_data="dg|all|Маврикий")],
+        [InlineKeyboardButton("🌍 Все направления", callback_data="dg|all|all"),
+         InlineKeyboardButton("🗺 10 стран", callback_data="dg|all|top10")],
+    ]
+    return InlineKeyboardMarkup(rows)
+
+
+async def ask_digest(update, context):
+    """Показывает меню выбора подборки."""
+    ct_stop(context)
+    txt = ("🔥 Что собрать?\n\nВыбери тип поездки или страну — пришлю подборку "
+           "с ценами, постом для Инсты/ТГ и сценарием рилса.\n"
+           "Отели 3–5*, вылет из Москвы. Цены на одного/с детьми — оценка, точную скажу.")
+    if update.callback_query:
+        try:
+            await update.callback_query.edit_message_text(txt, reply_markup=digest_kb())
+        except Exception:
+            await context.bot.send_message(update.effective_chat.id, txt, reply_markup=digest_kb())
+    else:
+        await update.message.reply_text(txt, reply_markup=digest_kb())
+
+
+async def send_digest(context_or_update, context=None, kind="all", country="all"):
     upd = context_or_update if isinstance(context_or_update, Update) else None
     ctx = context if context is not None else context_or_update
     chat = upd.effective_chat.id if upd else int(get_setting("chat_id") or 0)
     if not chat:
         return
+    where = "все направления" if country == "all" else (
+        "10 стран" if country == "top10" else country)
+    label = " · ".join(x for x in (where, offers.KIND_TITLES.get(kind, "")) if x)
     if upd:
-        await upd.message.reply_text("🔎 Собираю туры с Турвизора, Слетать.ру, Левел и ТГ-каналов…")
+        if upd.callback_query:
+            await upd.callback_query.answer()
+            await ctx.bot.send_message(chat, f"🔎 Собираю: {label}…")
+        else:
+            await upd.message.reply_text(f"🔎 Собираю: {label}…")
     try:
         await ctx.bot.send_chat_action(chat, ChatAction.TYPING)
     except Exception:
         pass
-    text, info = await make_digest()
+    text, info = await make_digest(kind=kind, country=country)
     con = db()
     con.execute("INSERT INTO digests(created,text) VALUES(?,?)",
                 (datetime.now().isoformat(timespec="seconds"), text))
@@ -1162,8 +1268,10 @@ async def send_digest(context_or_update, context=None):
             await ctx.bot.send_message(chat, part)
         except Exception as e:
             log.warning("digest send failed: %s", e)
-    if upd:
-        await ctx.bot.send_message(chat, f"📡 Источники: {info}\n«🔥 Подборка дня» — собрать заново.")
+    try:
+        await ctx.bot.send_message(chat, f"📡 Источники: {info}\nВыбрать другую подборку — «🔥 Подборка дня».")
+    except Exception:
+        pass
 
 
 async def digest_daily(context: ContextTypes.DEFAULT_TYPE):
@@ -1178,9 +1286,20 @@ async def digest_daily(context: ContextTypes.DEFAULT_TYPE):
 
 
 async def digest_button(update: Update, context):
-    ct_stop(context)
-    await send_digest(update, context)
+    await ask_digest(update, context)
 
+
+async def digest_cb(update: Update, context):
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    await q.answer()
+    parts = (q.data or "").split("|")
+    if len(parts) != 3:
+        return
+    _, kind, country = parts
+    await send_digest(update, context, kind=kind, country=country)
 
 async def on_error(update, context):
     log.error("Ошибка: %s", context.error, exc_info=context.error)
@@ -1263,6 +1382,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"^(?:✂️\s*)?Короче$"), ct_shorter))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:💾\s*)?Сохранить$"), ct_save))
     app.add_handler(MessageHandler(filters.Regex(DIGEST_RE), digest_button))
+    app.add_handler(CallbackQueryHandler(digest_cb, pattern=r"^dg\|"))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:🎨\s*)?Новая\s+тема$"), ct_prompt))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:📋\s*)?Сохранённые$"), content_list))
     app.add_handler(MessageHandler(filters.Regex(CANCEL_RE), cancel_plain))
