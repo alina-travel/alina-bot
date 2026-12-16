@@ -1054,6 +1054,7 @@ def _manual_posts(a, items, kind="all", country="all"):
             f"выезд {_date_txt(o.get('date_from'))}\n"
             f"💰 {price_txt}{who}" +
             (f", скидка {o['discount']}%" if o.get("discount") else "") +
+            f"\n🧳 Включено: перелёт, отель, трансфер, страховка (багаж — по тарифу)"
             f"\n🔗 {o.get('url') or ''}")
     ig = (f"Хочешь на море по цене кофе с собой? ☕️\n\n{base}\n\n"
           f"Мест мало — бронируй сразу, пока цена не улетела ✈️\n"
@@ -1075,7 +1076,8 @@ def _manual_digest(a, items, kind="all", country="all", total=0, topic=""):
     where = "" if country in ("all", "top10", None) else f" · {country}"
     head_title = TOPICS.get(topic) or "🔥 ВЫГОДНО СЕГОДНЯ"
     lines = [f"{head_title} · {today_local().strftime('%d.%m.%Y')}{where}".strip(),
-             "✈️ Вылет из Москвы", ""]
+             "✈️ Вылет из Москвы",
+             "🧳 Включено: перелёт, отель, трансфер, страховка (багаж — по тарифу авиакомпании)", ""]
     if kind and kind != "all":
         lines.append(f"👥 Подборка: {title} (цены с пометкой «≈ оценка» — ориентир, точную скажу в личке)")
     if not items:
@@ -1125,6 +1127,8 @@ DIGEST_PROMPT = """Ты — ассистент турагента Алины. Т
 Сделай так:
 1) Подборка «🔥 ВЫГОДНО СЕГОДНЯ» — 5–6 лучших вариантов: самый дешёвый, лучшая скидка и разные направления. По каждому: отель и звёзды, курорт, даты/ночей, питание, цена и за кого, цена за человека, ссылка. Ссылки бери ровно из данных, не выдумывай.
 2) Короткий вывод «💡 ГДЕ ВЫГОДНЕЕ»: на одного, на двоих или на семью — на основе цен за человека; если оценка — честно скажи «ориентировочно, уточнить в личке».
+Обязательно указывай, что входит в пакет: перелёт, отель, трансфер и страховка (багаж — по тарифу авиакомпании), а также питание отеля. Если задана тема подборки (Новый год, Рождество, майские, подборка недели) — заголовок и посты делай под неё.
+
 3) Пост для TELEGRAM (400–700 знаков, 1–2 лучших варианта с ценами и ссылками на тур, в конце призыв писать в личку; ссылки на авиабилеты и Авиасейлс НЕ добавляй — пост только про туры).
 4) Пост для INSTAGRAM (700–1100 знаков, крючок в первой строке, 3–5 абзацев, пара эмодзи, призыв в личку/комменты, 8–10 хэштегов).
 5) Сценарий REELS: 4 кадра — что в кадре и текст на экране.
@@ -1227,6 +1231,7 @@ async def make_digest(kind="all", country="all", topic=""):
     meta = _carousel_meta(a, items, kind, country, topic)
     meta["topic"] = topic
     meta["photos"] = [o["photo"] for o in photos]
+    meta["palette"] = "pink" if topic in ("xmas", "may") else "yellow"
     for i, g in enumerate(meta.get("groups") or []):
         if not g.get("photo") and meta["photos"]:
             g["photo"] = meta["photos"][i % len(meta["photos"])]
@@ -1397,7 +1402,8 @@ def _parts_kb(did):
         [InlineKeyboardButton("✈️ Пост в Telegram", callback_data=f"dgp|tg|{did}"),
          InlineKeyboardButton("📸 Пост в Instagram", callback_data=f"dgp|ig|{did}")],
         [InlineKeyboardButton("🎬 Сценарий Reels", callback_data=f"dgp|reels|{did}"),
-         InlineKeyboardButton("🖼 Карусель для Инсты", callback_data=f"dgp|carousel|{did}")],
+         InlineKeyboardButton("🖼 Карусель жёлтая", callback_data=f"dgp|carousel_y|{did}")],
+        [InlineKeyboardButton("🖼 Карусель розовая", callback_data=f"dgp|carousel_p|{did}")],
         [InlineKeyboardButton("📄 Всё текстом", callback_data=f"dgp|all|{did}")],
     ])
 
@@ -1502,8 +1508,9 @@ async def digest_part_cb(update: Update, context):
     except Exception:
         meta = {}
 
-    if what == "carousel":
-        await _send_carousel(context, chat, meta, did)
+    if what in ("carousel", "carousel_y", "carousel_p"):
+        pal = {"carousel_y": "yellow", "carousel_p": "pink"}.get(what) or meta.get("palette") or "yellow"
+        await _send_carousel(context, chat, meta, did, palette=pal)
         return
     if what == "all":
         blocks = [saved.get(k) for k in ("tg", "ig", "reels")]
@@ -1520,7 +1527,7 @@ async def digest_part_cb(update: Update, context):
         await context.bot.send_message(chat, chunk)
 
 
-async def _send_carousel(context, chat, meta, did):
+async def _send_carousel(context, chat, meta, did, palette=None):
     groups = meta.get("groups") or []
     if not groups:
         await context.bot.send_message(chat, "Не для чего делать карусель — в подборке нет туров.")
@@ -1541,7 +1548,8 @@ async def _send_carousel(context, chat, meta, did):
         pass
     out_dir = f"/tmp/car_{did}_{int(time.time())}"
     try:
-        paths = await asyncio.to_thread(carousel.render_carousel, title, sub, groups, out_dir)
+        pal = palette or meta.get("palette") or "yellow"
+        paths = await asyncio.to_thread(carousel.render_carousel, title, sub, groups, out_dir, palette=pal)
     except Exception as e:
         log.warning("carousel render failed: %s", e)
         paths = []

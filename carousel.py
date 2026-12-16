@@ -1,270 +1,230 @@
-"""Генератор карточек-карусели для Instagram в стиле Алины."""
-import io
-import os
-import textwrap
-import urllib.request
-
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+import os, io, re, urllib.request, math
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 
 W, H = 1080, 1350
-DIR = os.path.dirname(os.path.abspath(__file__))
-FONTS = os.path.join(DIR, "assets", "fonts")
+BASE = os.path.dirname(os.path.abspath(__file__))
+FONT_BOLD = os.path.join(BASE, "assets", "fonts", "Montserrat.ttf")
+ACCENTS = {"yellow": (255, 208, 62), "pink": (255, 134, 178)}
+DARK = (20, 26, 36)
+WHITE = (255, 255, 255)
+INCLUDED = "ПЕРЕЛЁТ + ОТЕЛЬ + ТРАНСФЕР + СТРАХОВКА"
 
 
-def _font(name, size, weight=None):
-    path = os.path.join(FONTS, name)
-    if not os.path.exists(path):
-        path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    f = ImageFont.truetype(path, size)
-    if weight is not None:
-        try:
-            f.set_variation_by_axes([weight])
-        except Exception:
-            pass
-    return f
+def F(size, weight=700):
+    ft = ImageFont.truetype(FONT_BOLD, size)
+    try:
+        ft.set_variation_by_axes([weight])
+    except Exception:
+        pass
+    return ft
 
 
-def sans(size, weight=500):
-    return _font("Montserrat.ttf", size, weight)
-
-
-def hand(size, weight=700):
-    return _font("Caveat.ttf", size, weight)
-
-
-def script(size):
-    return _font("Pacifico.ttf", size)
-
-
-def load_image(url, timeout=20):
-    if not url:
-        return None
+def load_photo(url, w=W, h=H):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            img = Image.open(io.BytesIO(r.read()))
-            return img.convert("RGB")
+        data = urllib.request.urlopen(req, timeout=15).read()
+        img = Image.open(io.BytesIO(data)).convert("RGB")
     except Exception:
-        return None
+        img = Image.new("RGB", (w, h), (30, 60, 95))
+    return cover(img, w, h)
 
 
-def cover(img, w=W, h=H):
-    if img is None:
-        return None
+def cover(img, w, h):
     iw, ih = img.size
-    k = max(w / iw, h / ih)
-    img = img.resize((int(iw * k + 0.5), int(ih * k + 0.5)), Image.LANCZOS)
-    x = (img.width - w) // 2
-    y = (img.height - h) // 2
-    return img.crop((x, y, x + w, y + h))
+    sc = max(w / iw, h / ih)
+    img = img.resize((max(1, int(iw * sc)), max(1, int(ih * sc))), Image.LANCZOS)
+    iw, ih = img.size
+    left, top = (iw - w) // 2, (ih - h) // 2
+    return img.crop((left, top, left + w, top + h))
 
 
-def darken(img, top=0.35, bottom=0.75):
-    w, h = img.size
-    grad = Image.new("L", (1, h))
-    px = grad.load()
-    for y in range(h):
-        t = y / max(1, h - 1)
-        px[0, y] = int(255 * (top + (bottom - top) * t))
-    grad = grad.resize((w, h))
-    black = Image.new("RGB", (w, h), (10, 16, 26))
-    return Image.composite(black, img, grad)
+def shade(img, top=90, bottom=200):
+    ov = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(ov)
+    for y in range(H):
+        a = int(top + (bottom - top) * (y / H))
+        d.line([(0, y), (W, y)], fill=a)
+    dark = Image.new("RGB", (W, H), (8, 12, 20))
+    return Image.composite(dark, img, ov)
 
 
-def rounded_panel(img, box, radius=44, color=(255, 255, 255), alpha=245):
-    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    d.rounded_rectangle(box, radius=radius, fill=color + (alpha,))
-    img.paste(Image.alpha_composite(img.convert("RGBA"), layer).convert("RGB"), (0, 0))
-
-
-def center_text(d, y, text, font, fill, width=W, stroke=0, stroke_fill=None):
-    bbox = d.textbbox((0, 0), text, font=font, stroke_width=stroke)
-    x = (width - (bbox[2] - bbox[0])) // 2 - bbox[0]
-    d.text((x, y), text, font=font, fill=fill, stroke_width=stroke, stroke_fill=stroke_fill)
-    return bbox[3] - bbox[1]
-
-
-def wrap(text, font, max_width, draw):
-    words = str(text).split()
+def wrap(text, font, max_w, draw):
+    words = text.split()
     lines, cur = [], ""
-    for w in words:
-        t = (cur + " " + w).strip()
-        if draw.textlength(t, font=font) <= max_width or not cur:
+    for wd in words:
+        t = (cur + " " + wd).strip()
+        if draw.textlength(t, font=font) <= max_w or not cur:
             cur = t
         else:
             lines.append(cur)
-            cur = w
+            cur = wd
     if cur:
         lines.append(cur)
     return lines
 
 
-def cover_slide(title, subtitle, photo, out_path, label="ПОДБОРКА ТУРОВ · ВЫЛЕТ ИЗ МОСКВЫ"):
-    img = cover(load_image(photo)) if photo else None
-    if img is None:
-        img = Image.new("RGB", (W, H), (24, 48, 74))
-    img = darken(img, 0.25, 0.8)
+def draw_lines(draw, lines, x, y, font, fill, lh):
+    for ln in lines:
+        draw.text((x, y), ln, font=font, fill=fill)
+        y += lh
+    return y
+
+
+def pill(draw, x, y, text, font, bg=WHITE, fg=DARK, padx=34, pady=18, radius=26):
+    tw = draw.textlength(text, font=font)
+    bb = font.getbbox("Й")
+    th = bb[3] - bb[1]
+    box = [x, y, x + tw + padx * 2, y + th + pady * 2 + 8]
+    draw.rounded_rectangle(box, radius=radius, fill=bg)
+    draw.text((x + padx, y + pady), text, font=font, fill=fg)
+    return box[3]
+
+
+def fit_title(draw, text, max_w, start=112, min_size=62, weight=800):
+    size = start
+    while size > min_size:
+        f = F(size, weight)
+        if all(draw.textlength(ln, font=f) <= max_w for ln in wrap(text, f, max_w, draw)):
+            return f, size
+        size -= 4
+    return F(min_size, weight), min_size
+def slide_cover(title, subtitle, meta_lines, photo, out_path, accent):
+    img = load_photo(photo)
+    img = shade(img, 110, 215)
     d = ImageDraw.Draw(img)
-    d.text((60, 70), label, font=sans(26, 600), fill=(255, 255, 255))
-    y = 420
-    for line in wrap(title, script(118), W - 140, d)[:4]:
-        hgt = center_text(d, y, line, script(118), (255, 255, 255), stroke=2,
-                          stroke_fill=(10, 25, 40))
-        y += hgt + 36
-    if subtitle:
-        y += 30
-        for line in wrap(subtitle, sans(34, 500), W - 180, d)[:3]:
-            hgt = center_text(d, y, line, sans(34, 500), (240, 246, 252))
-            y += hgt + 20
-    d.text((60, H - 90), "цены за двоих · отели 3–5*", font=sans(28, 500),
-           fill=(230, 238, 246))
-    img.save(out_path, "JPEG", quality=92)
-    return out_path
-COUNTRY_SUB = {
-    "Турция": "море, всё включено и перелёт 3–4 часа",
-    "Египет": "тёплое море и подводный мир зимой",
-    "ОАЭ": "солнце и лучшее время для поездки",
-    "Вьетнам": "долгий сезон и экзотика без визы",
-    "Таиланд": "зимой — идеальная погода",
-    "Шри-Ланка": "океан, чай и слоны",
-    "Китай": "Хайнань: море и восточный колорит",
-    "Мальдивы": "виллы над водой и бирюза",
-    "Сейшелы": "уединённые пляжи и гранитные скалы",
-    "Гоа": "йога, океан и ярмарки",
-    "Маврикий": "лагуны и романтические закаты",
-}
-
-
-def fmt_price(p):
-    return f"{int(p):,}".replace(",", " ") + " ₽"
-
-
-def country_slide(country, hotels, photo, out_path, subtitle=None, budget=None, dates_txt=""):
-    img = cover(load_image(photo)) if photo else None
-    if img is None:
-        img = Image.new("RGB", (W, H), (30, 64, 92))
-    img = img.filter(ImageFilter.GaussianBlur(1.2))
-    img = darken(img, 0.15, 0.55)
-    n = max(1, len(hotels[:4]))
-    panel_top = 296
-    row_h = min(190, (H - 70 - panel_top - 60) // n)
-    panel_bottom = min(H - 60, panel_top + n * row_h + 56)
-    rounded_panel(img, (44, panel_top, W - 44, panel_bottom), radius=46,
-                  color=(255, 255, 255), alpha=250)
-    d = ImageDraw.Draw(img)
-    d.text((80, 84), country, font=hand(132, 700), fill=(255, 255, 255), stroke_width=2,
-           stroke_fill=(12, 28, 46))
-    sub = subtitle or COUNTRY_SUB.get(country, "вылет из Москвы")
-    if dates_txt:
-        sub = f"{sub} · {dates_txt}"
-    d.text((84, 232), sub[:70], font=sans(28, 500), fill=(240, 246, 252))
-    y = panel_top + 40
-    if budget:
-        d.text((96, y), budget, font=sans(26, 600), fill=(232, 122, 38))
+    y = 150
+    f, size = fit_title(d, title.upper(), W - 120)
+    lines = wrap(title.upper(), f, W - 120, d)
+    y = draw_lines(d, lines, 60, y, f, WHITE, int(size * 1.06))
+    y += 30
+    y = pill(d, 60, y, subtitle.upper(), F(38, 700), bg=WHITE, fg=DARK) + 34
+    for ln in meta_lines:
+        d.text((60, y), ln.upper(), font=F(32, 600), fill=accent)
         y += 46
-    for i, o in enumerate(hotels[:4]):
-        top = y + i * row_h
-        if i:
-            d.line((96, top - 16, W - 96, top - 16), fill=(228, 233, 240), width=2)
-        name = f"{o.get('stars') or ''}{'* ' if o.get('stars') else ''}{o.get('hotel') or 'Отель'}"
-        lines = wrap(name, sans(36, 700), W - 96 - 96 - 300, d)[:2]
-        d.text((96, top), lines[0], font=sans(36, 700), fill=(20, 34, 52))
-        yy = top + 44
-        if len(lines) > 1:
-            d.text((96, yy), lines[1], font=sans(36, 700), fill=(20, 34, 52))
-            yy += 44
-        sub_bits = []
-        if o.get("resort"):
-            sub_bits.append(o["resort"])
-        if o.get("nights"):
-            sub_bits.append(f"{o['nights']} ноч.")
-        if o.get("meal"):
-            sub_bits.append(o["meal"])
-        if o.get("date_from"):
-            sub_bits.append(f"выезд {o['date_from']}")
-        d.text((96, yy), " · ".join(sub_bits)[:58], font=sans(25, 500), fill=(104, 116, 132))
-        price_txt = fmt_price(o.get("price") or 0)
-        pw = d.textlength(price_txt, font=sans(40, 700))
-        d.text((W - 96 - pw, top), price_txt, font=sans(40, 700), fill=(232, 122, 38))
-        pw2 = d.textlength("на двоих", font=sans(24, 500))
-        d.text((W - 96 - pw2, top + 46), "на двоих", font=sans(24, 500), fill=(104, 116, 132))
-        if o.get("family_note"):
-            d.text((96, yy + 36), o["family_note"], font=sans(25, 600), fill=(38, 140, 90))
-    img.save(out_path, "JPEG", quality=92)
+    img.save(out_path, quality=92)
     return out_path
 
 
-def final_slide(out_path, bullets=None, cta="Пиши «хочу» в личку",
-                contacts="Telegram · WhatsApp · +7", title="Почему бронировать сейчас?"):
-    img = Image.new("RGB", (W, H), (255, 255, 255))
+def slide_country(group, idx, out_path, accent):
+    photo = group.get("photo") or ""
+    img = load_photo(photo)
+    img = img.filter(ImageFilter.GaussianBlur(2))
+    img = shade(img, 150, 210)
     d = ImageDraw.Draw(img)
-    d.rectangle((0, 0, W, 30), fill=(232, 122, 38))
-    ty = 130
-    for line in wrap(title, hand(104, 700), W - 140, d)[:2]:
-        d.text((70, ty), line, font=hand(104, 700), fill=(20, 34, 52))
-        ty += 110
-    bullets = bullets or [
-        "Цены растут ближе к вылету — сейчас дешевле",
-        "Лучшие отели разбирают первыми",
-        "Бронь сейчас — оплата частями",
-        "Подберу и забронирую бесплатно",
-    ]
-    y = max(380, ty + 30)
-    for b in bullets:
-        d.ellipse((70, y, 118, y + 48), fill=(38, 160, 100))
-        d.line((84, y + 24, 94, y + 35), fill=(255, 255, 255), width=6)
-        d.line((94, y + 35, 106, y + 13), fill=(255, 255, 255), width=6)
-        for line in wrap(b, sans(36, 600), W - 230, d)[:2]:
-            d.text((140, y), line, font=sans(36, 600), fill=(20, 34, 52))
-            y += 46
-        y += 58
-    d.rounded_rectangle((70, H - 330, W - 70, H - 190), radius=70, fill=(20, 34, 52))
-    cw = d.textlength(cta, font=sans(44, 700))
-    d.text(((W - cw) / 2, H - 288), cta, font=sans(44, 700), fill=(255, 255, 255))
-    cw2 = d.textlength(contacts, font=sans(28, 500))
-    d.text(((W - cw2) / 2, H - 140), contacts, font=sans(28, 500), fill=(104, 116, 132))
-    img.save(out_path, "JPEG", quality=92)
+    country = (group.get("country") or "ТУРЦИЯ").upper()
+    f, size = fit_title(d, country, W - 120, start=104, min_size=64)
+    d.text((60, 110), country, font=f, fill=WHITE)
+    hotels = (group.get("hotels") or [])[:2]
+    if hotels:
+        mn = min(h["price"] for h in hotels)
+        d.text((60, 110 + size + 22), f"ОТ {mn:,} ₽ НА ДВОИХ".replace(",", " "),
+               font=F(38, 700), fill=accent)
+    top = 340
+    if not hotels:
+        img.save(out_path, quality=92)
+        return out_path
+    row_h = 168
+    panel_bottom = top + 30 + row_h * len(hotels) + 92
+    panel_bottom = min(H - 70, panel_bottom)
+    d.rounded_rectangle([50, top, W - 50, panel_bottom], radius=34, fill=WHITE)
+    y = top + 36
+    for n, h in enumerate(hotels):
+        x0, x1 = 92, W - 92
+        star = (h.get("stars") or "") and f"{h.get('stars')}* " or ""
+        name = f"{star}{h.get('hotel', '')}".strip()
+        nf = F(36, 800)
+        nl = wrap(name, nf, 620, d)[:2]
+        yy = y
+        for ln in nl:
+            d.text((x0, yy), ln, font=nf, fill=DARK)
+            yy += 42
+        sub = []
+        if h.get("nights"):
+            sub.append(f"{h['nights']} ноч.")
+        if h.get("meal"):
+            sub.append(str(h["meal"]))
+        if h.get("date_from"):
+            sub.append(str(h["date_from"]))
+        if h.get("resort"):
+            sub.append(str(h["resort"]))
+        d.text((x0, yy + 6), " · ".join(sub)[:64], font=F(25, 500), fill=(95, 102, 115))
+        price = f"{h['price']:,} ₽".replace(",", " ")
+        pf = F(38, 800)
+        pw = d.textlength(price, font=pf)
+        d.text((x1 - pw, y + 2), price, font=pf, fill=DARK)
+        d.text((x1 - pw, y + 48), "на двоих", font=F(22, 500), fill=(110, 116, 128))
+        if h.get("family_note"):
+            d.text((x1 - d.textlength(h["family_note"], font=F(22, 600)), yy + 44), h["family_note"],
+                   font=F(22, 600), fill=accent_dark(accent))
+        if n < len(hotels) - 1:
+            d.line([(x0, y + row_h - 26), (x1, y + row_h - 26)], fill=(232, 235, 240), width=2)
+        y += row_h
+    # accent strip "что включено"
+    strip_y = panel_bottom - 74
+    d.rounded_rectangle([50, strip_y, W - 50, strip_y + 62], radius=22, fill=accent)
+    txt = "ВКЛЮЧЕНО: " + INCLUDED
+    d.text(((W - d.textlength(txt, font=F(25, 800))) / 2, strip_y + 15), txt, font=F(25, 800), fill=DARK)
+    img.save(out_path, quality=92)
     return out_path
 
-def render_carousel(title, subtitle, groups, out_dir, contacts=None, bullets=None):
-    """groups: [{"country": ..., "photo": url, "hotels": [offer,...], "dates_txt": ...}]"""
+
+def accent_dark(accent):
+    return tuple(max(0, c - 90) for c in accent)
+def slide_final(photo, bullets, cta, out_path, accent):
+    img = load_photo(photo)
+    img = img.filter(ImageFilter.GaussianBlur(2))
+    img = shade(img, 160, 215)
+    d = ImageDraw.Draw(img)
+    f = F(128, 800)
+    d.text((60, 120), "ВЫВОД", font=f, fill=WHITE)
+    d.text((60, 262), "ПОЧЕМУ БРОНИРОВАТЬ СЕЙЧАС", font=F(46, 800), fill=accent)
+    top = 380
+    row_h = 112
+    bottom = min(H - 250, top + 44 + row_h * len(bullets))
+    d.rounded_rectangle([50, top, W - 50, bottom], radius=34, fill=WHITE)
+    y = top + 44
+    for b in bullets:
+        cx, cy = 86, y + 30
+        d.ellipse([cx - 20, cy - 20, cx + 20, cy + 20], fill=accent)
+        d.line([(cx - 9, cy + 1), (cx - 2, cy + 9), (cx + 11, cy - 8)], fill=DARK, width=5, joint="curve")
+        lines = wrap(b.upper(), F(32, 700), W - 300, d)[:2]
+        yy = y
+        for ln in lines:
+            d.text((154, yy), ln, font=F(32, 700), fill=DARK)
+            yy += 40
+        y += row_h
+    cy = H - 170
+    f2 = F(40, 800)
+    tw = d.textlength(cta.upper(), font=f2)
+    d.rounded_rectangle([60, cy, 60 + tw + 70, cy + 86], radius=43, fill=accent)
+    d.text((95, cy + 20), cta.upper(), font=f2, fill=DARK)
+    img.save(out_path, quality=92)
+    return out_path
+
+
+def render_carousel(title, subtitle, groups, out_dir, palette="yellow", cta=None):
     os.makedirs(out_dir, exist_ok=True)
+    accent = ACCENTS.get(palette, ACCENTS["yellow"])
     paths = []
-    cover_photo = ""
+    first_photo = ""
     for g in groups:
         if g.get("photo"):
-            cover_photo = g["photo"]
+            first_photo = g["photo"]
             break
-    if not cover_photo:
-        for g in groups:
-            for h in g.get("hotels") or []:
-                if h.get("photo"):
-                    cover_photo = h["photo"]
-                    break
-            if cover_photo:
-                break
+    meta_lines = ["ТУРЫ 3–5*", "ВКЛЮЧЕНО: ПЕРЕЛЁТ, ОТЕЛЬ, ТРАНСФЕР, СТРАХОВКА"]
     p = os.path.join(out_dir, "slide1.jpg")
-    cover_slide(title, subtitle, cover_photo, p)
-    paths.append(p)
+    paths.append(slide_cover(title, subtitle, meta_lines, first_photo, p, accent))
     for i, g in enumerate(groups[:4], 2):
-        photo = g.get("photo")
-        if not photo:
-            for h in g.get("hotels") or []:
-                if h.get("photo"):
-                    photo = h["photo"]
-                    break
-        hotels = []
-        for h in (g.get("hotels") or [])[:3]:
-            item = dict(h)
-            if h.get("price"):
-                item["family_note"] = f"семье 2+1 ≈ {fmt_price(h['price'] * 1.25)}"
-            hotels.append(item)
         p = os.path.join(out_dir, f"slide{i}.jpg")
-        country_slide(g.get("country") or "Турция", hotels, photo, p,
-                      dates_txt=g.get("dates_txt") or "")
-        paths.append(p)
+        g = dict(g)
+        if not g.get("photo"):
+            g["photo"] = first_photo
+        paths.append(slide_country(g, i, p, accent))
+    bullets = [
+        "Цены растут ближе к дате вылета",
+        "Лучшие отели разбирают первыми",
+        "Бронь сейчас = фиксация цены",
+    ]
     p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
-    final_slide(p, bullets=bullets, contacts=contacts or "Telegram · @Bazahotelsbot")
-    paths.append(p)
+    paths.append(slide_final(first_photo, bullets, cta or "Пиши «хочу» в личку — подберу тур", p, accent))
     return paths
