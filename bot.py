@@ -4,7 +4,7 @@ from datetime import datetime, date, time as dtime, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
 from telegram import (Update, ReplyKeyboardMarkup, ReplyKeyboardRemove,
-                      InlineKeyboardMarkup, InlineKeyboardButton)
+                      InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto)
 from telegram.constants import ChatAction
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ConversationHandler, MessageHandler, filters, ContextTypes)
@@ -1003,6 +1003,27 @@ def _price_line(o, kind):
     return f"{total} {e['label']} ({e['per_person']:,} ₽/чел)".replace(",", " ")
 
 
+def _nights_txt(n):
+    try:
+        n = int(n)
+    except Exception:
+        return "? ночей"
+    if n % 10 == 1 and n % 100 != 11:
+        w = "ночь"
+    elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        w = "ночи"
+    else:
+        w = "ночей"
+    return f"{n} {w}"
+
+
+def _date_txt(d):
+    d = str(d or "")[:10]
+    if len(d) == 10 and d[4] == "-":
+        return d[8:10] + "." + d[5:7]
+    return d
+
+
 def _manual_posts(a, items, kind="all", country="all"):
     """Готовые пост для TG, пост для Instagram и сценарий Reels без ИИ."""
     top = _pick_top(a, items, kind, 2)
@@ -1016,20 +1037,19 @@ def _manual_posts(a, items, kind="all", country="all"):
     price_txt = f"{e['total']:,} ₽".replace(",", " ")
     who = "" if e["label"] == "на двоих" else f" ({e['label']})"
     base = (f"{stars}{o['hotel']}, {loc}\n"
-            f"{o.get('nights') or '?'} ночей, {o.get('meal') or 'питание по выбору'}, "
-            f"выезд {str(o.get('date_from') or '')[:10]}\n"
+            f"{_nights_txt(o.get('nights'))}, {o.get('meal') or 'питание по выбору'}, "
+            f"выезд {_date_txt(o.get('date_from'))}\n"
             f"💰 {price_txt}{who}" +
             (f", скидка {o['discount']}%" if o.get("discount") else "") +
             f"\n🔗 {o.get('url') or ''}")
     ig = (f"Хочешь на море по цене кофе с собой? ☕️\n\n{base}\n\n"
           f"Мест мало — бронируй сразу, пока цена не улетела ✈️\n"
           f"Пиши «хочу» в личку — подберу под твои даты 💌\n\n{_hash_tags(o)}")
-    tg = (f"🔥 {stars}{o['hotel']}, {loc}\n{base}\n\n"
-          f"Пиши в личку — подберу и забронирую 💌\n"
-          f"Билеты ищи здесь: https://www.aviasales.ru/?marker={AVIASALES_MARKER}")
+    tg = (f"🔥 {base}\n\n"
+          f"Пиши в личку — подберу и забронирую 💌")
     reels = (f"🎬 REELS (15–20 сек)\n"
              f"Кадр 1 (0–3 с): красивый пляж/бассейн отеля — текст на экране: «{loc} от {price_txt}!»\n"
-             f"Кадр 2 (3–8 с): фото номера/отеля {stars}{o['hotel']} — текст: «{loc}, {o.get('nights') or '?'} ночей, {o.get('meal') or ''}»\n"
+             f"Кадр 2 (3–8 с): фото номера/отеля {stars}{o['hotel']} — текст: «{loc}, {_nights_txt(o.get('nights'))}, {o.get('meal') or ''}»\n"
              f"Кадр 3 (8–13 с): цена крупно — «{price_txt}{who}{', скидка ' + str(o['discount']) + '%' if o.get('discount') else ''}»\n"
              f"Кадр 4 (13–18 с): ты или вид отеля — текст: «Пиши «хочу» в личку»\n"
              f"Трек: трендовый летний, субтитры крупным шрифтом.")
@@ -1090,7 +1110,7 @@ DIGEST_PROMPT = """Ты — ассистент турагента Алины. Т
 Сделай так:
 1) Подборка «🔥 ВЫГОДНО СЕГОДНЯ» — 5–6 лучших вариантов: самый дешёвый, лучшая скидка и разные направления. По каждому: отель и звёзды, курорт, даты/ночей, питание, цена и за кого, цена за человека, ссылка. Ссылки бери ровно из данных, не выдумывай.
 2) Короткий вывод «💡 ГДЕ ВЫГОДНЕЕ»: на одного, на двоих или на семью — на основе цен за человека; если оценка — честно скажи «ориентировочно, уточнить в личке».
-3) Пост для TELEGRAM (400–700 знаков, 1–2 лучших варианта с ценами и ссылками, в конце призыв писать в личку; добавь ссылку https://www.aviasales.ru/?marker=__MARKER__).
+3) Пост для TELEGRAM (400–700 знаков, 1–2 лучших варианта с ценами и ссылками на тур, в конце призыв писать в личку; ссылки на авиабилеты и Авиасейлс НЕ добавляй — пост только про туры).
 4) Пост для INSTAGRAM (700–1100 знаков, крючок в первой строке, 3–5 абзацев, пара эмодзи, призыв в личку/комменты, 8–10 хэштегов).
 5) Сценарий REELS: 4 кадра — что в кадре и текст на экране.
 
@@ -1128,7 +1148,7 @@ async def make_digest(kind="all", country="all"):
     offers_list, status = await asyncio.to_thread(offers.collect, TG_CHANNELS)
     sources_info = ", ".join(f"{k}: {v}" for k, v in status.items())
     if not offers_list:
-        return (f"😔 Сегодня не смогла собрать туры.\nИсточники: {sources_info}", sources_info)
+        return (f"😔 Сегодня не смогла собрать туры.\nИсточники: {sources_info}", sources_info, [])
 
     items = offers.filter_offers(offers_list, country=country, kind=kind)
     a = offers.analyse(items)
@@ -1138,7 +1158,7 @@ async def make_digest(kind="all", country="all"):
     head = f"Запрос: {where}; тип: {title}."
     if not items:
         return (f"😔 По запросу «{where} · {title}» сегодня предложений нет.\n"
-                f"Источники: {sources_info}", sources_info)
+                f"Источники: {sources_info}", sources_info, [])
 
     pool, seen = [], set()
     candidates = (a["cheapest_per_person"] + a["best_discount"] +
@@ -1178,7 +1198,16 @@ async def make_digest(kind="all", country="all"):
         log.warning("digest ai error: %s", e)
         text = _manual_digest(a, items, kind, country, len(offers_list))
         text += f"\n\n(ИИ недоступен: {e} — подборка собрана шаблоном)"
-    return text, sources_info
+
+    top = []
+    for o in candidates:
+        if o not in top:
+            top.append(o)
+        if len(top) >= 4:
+            break
+    await asyncio.to_thread(offers.enrich_photos, top, 4)
+    photos = [o for o in top if o.get("photo")]
+    return text, sources_info, photos
 
 
 def _split_for_tg(text, size=3800):
@@ -1238,6 +1267,27 @@ async def ask_digest(update, context):
         await update.message.reply_text(txt, reply_markup=digest_kb())
 
 
+def _photo_caption(o, limit=900):
+    stars = f"{o['stars']}* " if o.get("stars") else ""
+    loc = ", ".join(x for x in (o.get("country"), o.get("resort")) if x)
+    bits = [f"{stars}{o.get('hotel') or 'отель'}"]
+    if loc:
+        bits.append(loc)
+    if o.get("nights"):
+        bits.append(f"{o['nights']} ноч.")
+    if o.get("meal"):
+        bits.append(o["meal"])
+    if o.get("date_from"):
+        bits.append(f"выезд {str(o['date_from'])[:10]}")
+    line1 = " · ".join(bits)
+    price = f"💰 {o['price']:,} ₽".replace(",", " ")
+    if o.get("discount"):
+        price += f" (скидка {o['discount']}%)"
+    link = o.get("url") or ""
+    cap = f"{line1}\n{price}" + (f"\n{link}" if link else "")
+    return cap[:limit]
+
+
 async def send_digest(context_or_update, context=None, kind="all", country="all"):
     upd = context_or_update if isinstance(context_or_update, Update) else None
     ctx = context if context is not None else context_or_update
@@ -1257,7 +1307,7 @@ async def send_digest(context_or_update, context=None, kind="all", country="all"
         await ctx.bot.send_chat_action(chat, ChatAction.TYPING)
     except Exception:
         pass
-    text, info = await make_digest(kind=kind, country=country)
+    text, info, photos = await make_digest(kind=kind, country=country)
     con = db()
     con.execute("INSERT INTO digests(created,text) VALUES(?,?)",
                 (datetime.now().isoformat(timespec="seconds"), text))
@@ -1268,6 +1318,12 @@ async def send_digest(context_or_update, context=None, kind="all", country="all"
             await ctx.bot.send_message(chat, part)
         except Exception as e:
             log.warning("digest send failed: %s", e)
+    if photos:
+        try:
+            media = [InputMediaPhoto(media=o["photo"], caption=_photo_caption(o)) for o in photos]
+            await ctx.bot.send_media_group(chat, media)
+        except Exception as e:
+            log.warning("digest photos failed: %s", e)
     try:
         await ctx.bot.send_message(chat, f"📡 Источники: {info}\nВыбрать другую подборку — «🔥 Подборка дня».")
     except Exception:

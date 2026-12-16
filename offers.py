@@ -113,7 +113,8 @@ def _relevant(o):
 def _norm(name, source, **kw):
     o = {"source": source, "country": "", "resort": "", "hotel": "", "stars": "",
          "price": 0, "old_price": 0, "discount": 0, "nights": 0, "adults": 2,
-         "kids": [], "meal": "", "date_from": "", "date_to": "", "url": "", "text": ""}
+         "kids": [], "meal": "", "date_from": "", "date_to": "", "url": "", "text": "",
+         "photo": ""}
     o.update(kw)
     if o["nights"] and o["price"]:
         people = max(1, o["adults"] + len(o["kids"]))
@@ -153,6 +154,8 @@ def tourvisor_hot(limit=60):
                 return unescape(re.sub(r"<[^>]+>", " ", m.group(1))).strip() if m else ""
 
             url = unescape(b.split('"')[0])
+            pm = re.search(r"background-image:\s*url\(['\"]?(https?://[^)'\"]+)", b)
+            photo = pm.group(1) if pm else ""
             price = _int(g("price"))
             old = _int(g("old-price"))
             pct = _int(g("percent"))
@@ -171,7 +174,7 @@ def tourvisor_hot(limit=60):
                 hotel=re.sub(r"^\d\*?\s*", "", name), stars=(stars_m.group(1) if stars_m else ""),
                 price=price, old_price=old, discount=pct, nights=int(nights_m.group(1)) if nights_m else 0,
                 adults=int(adults_m.group(1)) if adults_m else 2, meal=meal,
-                date_from=_month(opts) or "", url=url, text=loc + " " + opts))
+                date_from=_month(opts) or "", url=url, photo=photo, text=loc + " " + opts))
     # не отрезаем страны целиком: берём не больше limit предложений на страну
     per_country = {}
     kept = []
@@ -282,6 +285,38 @@ def tg_channels(channels):
                 nights=int(nights_m.group(1)) if nights_m else 0,
                 date_from=_month(txt), url=f"https://t.me/{ch}", text=txt[:900]))
     return out
+
+
+
+def _page_photo(url):
+    try:
+        h = fetch(url, timeout=10)
+    except Exception:
+        return ""
+    m = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)', h)
+    if not m:
+        m = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']', h)
+    return m.group(1) if m else ""
+
+
+def enrich_photos(items, limit=4):
+    """Добирает главное фото отеля со страницы тура (og:image) для тех, у кого нет."""
+    need = [o for o in items[:limit] if not o.get("photo") and o.get("url")]
+    if not need:
+        return items
+    with ThreadPoolExecutor(max_workers=min(4, len(need))) as ex:
+        futs = {ex.submit(_page_photo, o["url"]): o for o in need}
+        for fut in as_completed(futs):
+            try:
+                p = fut.result()
+            except Exception:
+                p = ""
+            if p:
+                m = re.match(r"https?://hotels\.sletat\.ru/i/f/(\d+)_0\.jpg", p)
+                if m:
+                    p = f"https://hotels.sletat.ru/i/im/{m.group(1)}_0_1280_720_1.jpg"
+                futs[fut]["photo"] = p
+    return items
 
 
 SOURCES = [
