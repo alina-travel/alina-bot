@@ -7,6 +7,7 @@ from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.constants import ChatAction
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, ConversationHandler,
                           MessageHandler, filters, ContextTypes)
+import offers
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
@@ -25,6 +26,10 @@ OPENROUTER_MODEL = (os.environ.get("OPENROUTER_MODEL") or "").strip()
 FREE_MODELS_CACHE = []
 
 AVIASALES_MARKER = (os.environ.get("AVIASALES_MARKER") or "804291").strip()
+
+TG_CHANNELS = [c.strip() for c in (os.environ.get("TG_CHANNELS") or
+               "turs_sale,travel_tema,saletur_ru,tourvisor_ru").split(",") if c.strip()]
+DIGEST_TIME = (os.environ.get("DIGEST_TIME") or "09:00").strip()
 
 STYLE_EXAMPLES = ""
 
@@ -207,7 +212,8 @@ TAGS = [
 ]
 
 MAIN_KB = ReplyKeyboardMarkup(
-    [["🏨 Отели", "👥 Клиенты"], ["⏰ Напоминалки", "🎨 Контент"]], resize_keyboard=True)
+    [["🏨 Отели", "👥 Клиенты"], ["⏰ Напоминалки", "🎨 Контент"],
+     ["🔥 Подборка дня"]], resize_keyboard=True)
 HOTEL_KB = ReplyKeyboardMarkup(
     [["➕ Добавить отель", "📋 Все отели"], ["🔍 Поиск", "◀️ Меню"]], resize_keyboard=True)
 CLIENT_KB = ReplyKeyboardMarkup(
@@ -226,6 +232,7 @@ CANCEL_KB = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 (S_Q,) = (50,)
 
 NAV_RE = r"^(?:◀️\s*Меню|🏨\s*Отели|👥\s*Клиенты|⏰\s*Напоминалки|🎨\s*Контент)$"
+DIGEST_RE = r"^(?:🔥\s*)?Подборка\s+дня$"
 CANCEL_RE = r"^(?:❌\s*)?Отмена$"
 m_text = filters.TEXT & ~filters.COMMAND & ~filters.Regex(CANCEL_RE)
 
@@ -252,6 +259,8 @@ CREATE TABLE IF NOT EXISTS reminders(
     client TEXT, contact TEXT, note TEXT, done INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS content(
     id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, text TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS digests(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT, text TEXT);
 """)
     con.commit()
     con.close()
@@ -374,7 +383,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "🏨 Отели — копилка с заметками и категориями\n"
         "👥 Клиенты — кто когда летит, трансфер, оплата\n"
         "⏰ Напоминалки — что и когда сделать\n"
-        "🎨 Контент — посты для Инсты, ТГ и идея рилса\n\n"
+        "🎨 Контент — посты для Инсты, ТГ и идея рилса\n"
+        "🔥 Подборка дня — туры с Турвизора, Слетать.ру, Левел и ТГ-каналов + готовые посты\n\n"
         "Выбирай кнопку внизу.",
         reply_markup=MAIN_KB)
 
@@ -392,11 +402,15 @@ async def cancel_plain(update, context):
     await update.message.reply_text("Ок, отменила. Что дальше?", reply_markup=MAIN_KB)
 
 async def nav_exit(update, context):
+    t = (update.message.text or "").strip()
+    if re.match(DIGEST_RE, t):
+        await digest_button(update, context)
+        return ConversationHandler.END
     await menu(update, context)
     return ConversationHandler.END
 
 def nav_handler():
-    return MessageHandler(filters.Regex(NAV_RE), nav_exit)
+    return MessageHandler(filters.Regex(NAV_RE) | filters.Regex(DIGEST_RE), nav_exit)
 
 async def menu(update, context):
     if not await guard(update):
@@ -929,6 +943,203 @@ async def daily_check(context: ContextTypes.DEFAULT_TYPE):
     con.commit()
     con.close()
 
+def _fmt_o(o, n=None):
+    bits = []
+    head = (f"{o['stars']}* " if o.get("stars") else "") + (o.get("hotel") or "отель")
+    bits.append(head.strip())
+    loc = ", ".join(x for x in (o.get("country"), o.get("resort")) if x)
+    if loc:
+        bits.append(loc)
+    if o.get("nights"):
+        bits.append(f"{o['nights']} ноч.")
+    if o.get("meal"):
+        bits.append(o["meal"])
+    if o.get("date_from"):
+        df = str(o["date_from"])
+        if len(df) == 10 and df[4] == "-":
+            df = df[8:10] + "." + df[5:7]
+        bits.append(df)
+    ppl = (o.get("adults") or 2) + len(o.get("kids") or [])
+    price = f"{o['price']:,} ₽".replace(",", " ")
+    if ppl > 1 and o.get("per_person"):
+        price += f" на {ppl} ({o['per_person']:,} ₽/чел)".replace(",", " ")
+    if o.get("discount"):
+        price += f" −{o['discount']}%"
+    bits.append(price)
+    bits.append(f"источник: {o.get('source')}")
+    line = ("• " if n is not None else "") + " · ".join(bits)
+    if o.get("url"):
+        line += f"\n  {o['url']}"
+    return line
+
+
+def _manual_digest(a, total):
+    """Детерминированная подборка, если ИИ недоступен."""
+    lines = [f"🔥 Выгодные туры на {today_local().strftime('%d.%m.%Y')}", ""]
+    lines.append("💸 Лучшие по цене за человека:")
+    for o in a["cheapest_per_person"][:4]:
+        lines.append(_fmt_o(o, 1))
+    if a["best_discount"]:
+        lines.append("\n🏷 Лучшие скидки:")
+        for o in a["best_discount"][:3]:
+            lines.append(_fmt_o(o, 1))
+    dirs = sorted(a["by_direction"].items(),
+                  key=lambda kv: kv[1][0]["per_night_person"] if kv[1] else 10 ** 9)[:6]
+    for d, lst in dirs:
+        lines.append(f"\n🌍 {d}:")
+        for o in lst:
+            lines.append(_fmt_o(o, 1))
+    lines.append(f"\nВсего разобрала {total} предложений.")
+    return "\n".join(lines)
+
+
+DIGEST_PROMPT = """Ты — ассистент турагента Алины. Тебе дали реальные туры, собранные из агрегаторов (Турвизор, Слетать.ру, Level.Travel) и телеграм-каналов на сегодня. Вылет из Москвы.
+Направления Алины: ОАЭ/Дубай, Хайнань, Турция (Анталья, Стамбул, Бодрум), Египет (Хургада, Шарм), Вьетнам (Нячанг, Фукуок), Таиланд (Пхукет, Самуи, Бангкок), Гоа, Шри-Ланка, Сейшелы, Мальдивы, Маврикий, Занзибар.
+
+Сделай так:
+1) Подборка «🔥 ВЫГОДНО СЕГОДНЯ» — 5–6 лучших вариантов: самый дешёвый по цене за человека, лучшая скидка, лучший по цене за ночь, если есть — семейный (с детьми) и вариант на одного/двоих. По каждому: отель и звёзды, курорт, даты/ночей, питание, цена и за кого (на 2 / на семью), цена за человека, ссылка. Ссылки бери ровно из данных, не выдумывай.
+2) Короткий вывод «Где выгоднее»: на одного, на двоих или на семью — на основе цен за человека; если данных на одного/семью нет, честно скажи «ориентировочно, уточнить в личке» и объясни почему (одноместное размещение дороже, дети часто со скидкой).
+3) Пост для TELEGRAM (400–700 знаков, 1–2 лучших варианта с ценами и ссылками, в конце призыв писать в личку; добавь ссылку https://www.aviasales.ru/?marker=__MARKER__).
+4) Пост для INSTAGRAM (700–1100 знаков, крючок в первой строке, 3–5 абзацев, пара эмодзи, призыв в личку/комменты, 8–10 хэштегов).
+5) Сценарий REELS: 4 кадра — что в кадре и текст на экране.
+
+Пиши по-русски, живо, без канцелярита. Не выдумывай отелей, цен и дат — только из данных. Разметку «###» и «**» не используй.
+Формат ответа строго:
+
+🔥 ВЫГОДНО СЕГОДНЯ
+…
+
+💡 ГДЕ ВЫГОДНЕЕ
+…
+
+📱 INSTAGRAM
+…
+
+✈️ TELEGRAM
+…
+
+🎬 REELS
+…
+"""
+
+
+def _voice_hint():
+    src = SYSTEM_PROMPT
+    i = src.find("Голос:")
+    j = src.find("Формат ответа")
+    if i >= 0 and j > i:
+        return src[i:j].strip()
+    return ""
+
+
+async def make_digest():
+    """Собирает туры и генерирует подборку + посты. Возвращает (текст, инфо)."""
+    offers_list, status = await asyncio.to_thread(offers.collect, TG_CHANNELS)
+    a = offers.analyse(offers_list)
+    sources_info = ", ".join(f"{k}: {v}" for k, v in status.items())
+    if not offers_list:
+        return (f"😔 Сегодня не смогла собрать туры.\nИсточники: {sources_info}", sources_info)
+
+    pool, seen = [], set()
+    candidates = (a["cheapest_per_person"] + a["best_discount"] +
+                  [x for lst in a["by_direction"].values() for x in lst] +
+                  a["family"] + a["solo"] + a["couple"] +
+                  sorted(offers_list, key=lambda x: x["per_night_person"] or 10 ** 9)[:10])
+    for o in candidates:
+        key = (o["hotel"], o["price"])
+        if key in seen:
+            continue
+        seen.add(key)
+        pool.append(o)
+    pool = pool[:22]
+
+    data_lines = []
+    for i, o in enumerate(pool, 1):
+        ppl = (o.get("adults") or 2) + len(o.get("kids") or [])
+        data_lines.append(
+            f"{i}. {o['stars']}* {o['hotel']} | {o['country']}, {o['resort']} | "
+            f"{o['nights']} ноч. | {o['meal']} | выезд {o['date_from']} | {o['price']} ₽ на {ppl} "
+            f"({o['per_person']} ₽/чел, {o['per_night_person']} ₽/ночь/чел) | "
+            f"скидка {o['discount']}% | {o['source']} | {o['url']}")
+    user_prompt = (f"Сегодня {today_local().strftime('%d.%m.%Y')}. "
+                   f"Собрано предложений: {len(offers_list)}.\n"
+                   f"Источники: {sources_info}\n\nТуры:\n" + "\n".join(data_lines))
+    voice = _voice_hint()
+    sys_prompt = DIGEST_PROMPT.replace("__MARKER__", AVIASALES_MARKER)
+    if voice:
+        sys_prompt += "\n\nГолос канала Алины:\n" + voice[:1200]
+    try:
+        text = await ai([{"role": "system", "content": sys_prompt},
+                         {"role": "user", "content": user_prompt}], temperature=0.7)
+        text = fix_links(text)
+    except Exception as e:
+        log.warning("digest ai error: %s", e)
+        text = _manual_digest(a, len(offers_list)) + f"\n\n(ИИ недоступен: {e})"
+    return text, sources_info
+
+
+def _split_for_tg(text, size=3800):
+    parts, cur = [], ""
+    for chunk in text.split("\n\n"):
+        if len(cur) + len(chunk) + 2 > size and cur:
+            parts.append(cur)
+            cur = chunk
+        else:
+            cur = (cur + "\n\n" + chunk) if cur else chunk
+    if cur:
+        parts.append(cur)
+    out = []
+    for p in parts:
+        while len(p) > size:
+            out.append(p[:size])
+            p = p[size:]
+        out.append(p)
+    return out
+
+
+async def send_digest(context_or_update, context=None):
+    upd = context_or_update if isinstance(context_or_update, Update) else None
+    ctx = context if context is not None else context_or_update
+    chat = upd.effective_chat.id if upd else int(get_setting("chat_id") or 0)
+    if not chat:
+        return
+    if upd:
+        await upd.message.reply_text("🔎 Собираю туры с Турвизора, Слетать.ру, Левел и ТГ-каналов…")
+    try:
+        await ctx.bot.send_chat_action(chat, ChatAction.TYPING)
+    except Exception:
+        pass
+    text, info = await make_digest()
+    con = db()
+    con.execute("INSERT INTO digests(created,text) VALUES(?,?)",
+                (datetime.now().isoformat(timespec="seconds"), text))
+    con.commit()
+    con.close()
+    for part in _split_for_tg(text):
+        try:
+            await ctx.bot.send_message(chat, part)
+        except Exception as e:
+            log.warning("digest send failed: %s", e)
+    if upd:
+        await ctx.bot.send_message(chat, f"📡 Источники: {info}\n«🔥 Подборка дня» — собрать заново.")
+
+
+async def digest_daily(context: ContextTypes.DEFAULT_TYPE):
+    chat = int(get_setting("chat_id") or 0)
+    if not chat:
+        log.warning("digest: chat_id не сохранён (напиши боту /start)")
+        return
+    try:
+        await send_digest(context)
+    except Exception:
+        log.exception("digest_daily failed")
+
+
+async def digest_button(update: Update, context):
+    ct_stop(context)
+    await send_digest(update, context)
+
+
 async def on_error(update, context):
     log.error("Ошибка: %s", context.error, exc_info=context.error)
 
@@ -1009,6 +1220,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"^(?:🔄\s*)?Ещё\s+вариант$"), ct_more))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:✂️\s*)?Короче$"), ct_shorter))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:💾\s*)?Сохранить$"), ct_save))
+    app.add_handler(MessageHandler(filters.Regex(DIGEST_RE), digest_button))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:🎨\s*)?Новая\s+тема$"), ct_prompt))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:📋\s*)?Сохранённые$"), content_list))
     app.add_handler(MessageHandler(filters.Regex(CANCEL_RE), cancel_plain))
@@ -1018,6 +1230,13 @@ def main():
 
     if app.job_queue:
         app.job_queue.run_daily(daily_check, time=dtime(7, 0, tzinfo=BOT_TZ))
+        try:
+            dh, dm = [int(x) for x in DIGEST_TIME.split(":")[:2]]
+        except ValueError:
+            dh, dm = 9, 0
+        app.job_queue.run_daily(digest_daily, time=dtime(dh, dm, tzinfo=BOT_TZ))
+        log.info("Подборка туров: ежедневно %02d:%02d (%s), каналы: %s",
+                 dh, dm, BOT_TZ.key, ", ".join(TG_CHANNELS) or "—")
         app.job_queue.run_repeating(check_reminders, interval=300, first=10)
         log.info("Напоминания: проверка каждые 5 мин; вылеты ежедневно 07:00 (%s)", BOT_TZ.key)
     else:

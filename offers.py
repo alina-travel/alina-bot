@@ -1,0 +1,299 @@
+"""Сбор туров из открытых источников и их анализ."""
+import json
+import logging
+import re
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from html import unescape
+
+log = logging.getLogger("offers")
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+
+# Направления, с которыми работает Алина
+DIRECTIONS = [
+    "ОАЭ", "Эмираты", "Дубай", "Абу-Даби", "Хайнань", "Китай", "Турция", "Анталья",
+    "Стамбул", "Бодрум", "Египет", "Хургада", "Шарм", "Вьетнам", "Нячанг", "Фукуок",
+    "Таиланд", "Пхукет", "Бангкок", "Паттайя", "Самуи", "Гоа", "Индия", "Шри-Ланка",
+    "Сейшелы", "Мальдивы", "Маврикий", "Занзибар", "Танзания",
+]
+
+TV_COUNTRIES = {1: "Египет", 2: "Таиланд", 4: "Турция", 8: "Мальдивы",
+                9: "ОАЭ", 12: "Шри-Ланка", 13: "Китай", 16: "Вьетнам"}
+
+MONTHS = {"янв": 1, "фев": 2, "мар": 3, "апр": 4, "май": 5, "мая": 5, "июн": 6,
+          "июл": 7, "авг": 8, "сен": 9, "окт": 10, "ноя": 11, "дек": 12}
+
+
+def fetch(url, timeout=20):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.5",
+        "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "ignore")
+
+
+def _int(s):
+    s = re.sub(r"[^\d]", "", s or "")
+    return int(s) if s else 0
+
+
+def _month(date_str):
+    m = re.search(r"(\d{1,2})\s*([а-яА-Я]{3,})", date_str or "")
+    if not m:
+        return None
+    mon = MONTHS.get(m.group(2).lower()[:3])
+    if not mon:
+        return None
+    try:
+        return datetime(2027 if mon < datetime.now().month else datetime.now().year,
+                        mon, int(m.group(1))).date().isoformat()
+    except ValueError:
+        return None
+
+
+def _relevant(o):
+    hay = " ".join(str(o.get(k) or "") for k in ("country", "resort", "hotel", "text")).lower()
+    if not o.get("price"):
+        return False
+    if o.get("country"):
+        return any(d.lower() in hay for d in DIRECTIONS)
+    return any(d.lower() in hay for d in DIRECTIONS)
+
+
+def _norm(name, source, **kw):
+    o = {"source": source, "country": "", "resort": "", "hotel": "", "stars": "",
+         "price": 0, "old_price": 0, "discount": 0, "nights": 0, "adults": 2,
+         "kids": [], "meal": "", "date_from": "", "date_to": "", "url": "", "text": ""}
+    o.update(kw)
+    if o["nights"] and o["price"]:
+        people = max(1, o["adults"] + len(o["kids"]))
+        o["per_night"] = round(o["price"] / o["nights"])
+        o["per_person"] = round(o["price"] / people)
+        o["per_night_person"] = round(o["price"] / o["nights"] / people)
+    else:
+        o["per_night"] = o["per_person"] = o["per_night_person"] = 0
+    if not o["discount"] and o["old_price"] and o["old_price"] > o["price"]:
+        o["discount"] = round(100 * (o["old_price"] - o["price"]) / o["old_price"])
+    return o
+
+
+# ---------------- Tourvisor ----------------
+def _tv_country(cid):
+    try:
+        return cid, fetch(f"https://www.tourvisor.ru/goryashchie-tury?departure=1&country={cid}&sort=0&nights=0")
+    except Exception as e:
+        log.warning("tourvisor %s: %s", TV_COUNTRIES.get(cid, cid), e)
+        return cid, ""
+
+
+def tourvisor_hot(limit=60):
+    out = []
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        pages = list(ex.map(_tv_country, TV_COUNTRIES.keys()))
+    for cid, h in pages:
+        cname = TV_COUNTRIES.get(cid, "")
+        if not h:
+            continue
+        for b in re.split(r'<a href="', h)[1:]:
+            if "trv-hot-tours-2__item" not in b[:400] or "trv-hot-tours-2__item-price" not in b:
+                continue
+
+            def g(cls):
+                m = re.search(r"trv-hot-tours-2__item-" + cls + r'[^>]*>(.*?)</div>', b, re.S)
+                return unescape(re.sub(r"<[^>]+>", " ", m.group(1))).strip() if m else ""
+
+            url = unescape(b.split('"')[0])
+            price = _int(g("price"))
+            old = _int(g("old-price"))
+            pct = _int(g("percent"))
+            name = g("name")
+            loc = g("location")
+            opts = g("options")
+            nights_m = re.search(r"(\d+)\s*нч", opts)
+            adults_m = re.search(r"(\d+)\s*взр", opts)
+            meal = [x.strip() for x in opts.split(",") if x.strip()]
+            meal = meal[2] if len(meal) > 2 else ""
+            stars_m = re.match(r"(\d)\*", name)
+            loc_parts = [x.strip() for x in loc.split(",")]
+            out.append(_norm(
+                name, "Tourvisor", country=loc_parts[0] if loc_parts else cname,
+                resort=loc_parts[1] if len(loc_parts) > 1 else "",
+                hotel=re.sub(r"^\d\*?\s*", "", name), stars=(stars_m.group(1) if stars_m else ""),
+                price=price, old_price=old, discount=pct, nights=int(nights_m.group(1)) if nights_m else 0,
+                adults=int(adults_m.group(1)) if adults_m else 2, meal=meal,
+                date_from=_month(opts) or "", url=url, text=loc + " " + opts))
+    return out[:limit]
+
+
+# ---------------- Sletat.ru ----------------
+def sletat_hot():
+    out = []
+    try:
+        h = fetch("https://sletat.ru/hot-tours/")
+    except Exception as e:
+        log.warning("sletat: %s", e)
+        return out
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', h, re.S)
+    if not m:
+        log.warning("sletat: нет __NEXT_DATA__")
+        return out
+    try:
+        data = json.loads(m.group(1))
+        tours = data["props"]["hydrationData"]["searchStore"]["tours"]
+    except Exception as e:
+        log.warning("sletat parse: %s", e)
+        return out
+    for t in tours:
+        kids = t.get("kidsAges") or []
+        if isinstance(kids, str):
+            kids = [int(x) for x in re.findall(r"\d+", kids)]
+        out.append(_norm(
+            t.get("hotelName") or "", "Слетать.ру",
+            country=t.get("countryName") or "", resort=t.get("resortName") or "",
+            hotel=t.get("hotelName") or "", stars=re.sub(r"\D", "", t.get("categoryName") or ""),
+            price=int(t.get("newPrice") or 0), old_price=int(t.get("oldPrice") or 0),
+            nights=int(t.get("nights") or 0), adults=int(t.get("adultsCount") or 2),
+            kids=list(kids), meal=t.get("mealName") or "",
+            date_from=t.get("departFrom") or "", date_to=t.get("departTo") or "",
+            url=t.get("hotelSitePath") or "", text=" ".join(
+                str(x) for x in (t.get("countryName"), t.get("resortName"), t.get("hotelName")))))
+    return out
+
+
+# ---------------- Level.Travel ----------------
+def level_travel_hot():
+    """Level.Travel закрыт JS-проверкой (Anubis). Пробуем, при блоке — пусто."""
+    out = []
+    try:
+        h = fetch("https://level.travel/hot", timeout=15)
+    except Exception as e:
+        log.warning("level.travel: %s", e)
+        return out
+    if "не бот" in h or "anubis" in h.lower():
+        log.info("level.travel: защита от ботов, пропускаем")
+        return out
+    for m in re.finditer(r'data-price="(\d+)"[^>]*data-hotel="([^"]+)"', h):
+        out.append(_norm(m.group(2), "Level.Travel", hotel=unescape(m.group(2)),
+                         price=int(m.group(1)), url="https://level.travel"))
+    return out
+
+
+# ---------------- Telegram-каналы ----------------
+def tg_channels(channels):
+    out = []
+    for ch in channels:
+        ch = ch.strip().lstrip("@")
+        if not ch:
+            continue
+        try:
+            h = fetch(f"https://t.me/s/{ch}", timeout=15)
+        except Exception as e:
+            log.warning("tg @%s: %s", ch, e)
+            continue
+        msgs = re.findall(
+            r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', h, re.S)
+        for raw in msgs[-30:]:
+            txt = unescape(re.sub(r"<br\s*/?>", "\n", raw))
+            txt = unescape(re.sub(r"<[^>]+>", "", txt)).strip()
+            if len(txt) < 20:
+                continue
+            prices = [_int(p) for p in re.findall(r"(?:₽|руб\.?|р\.)\s*([\d\s]{4,})|([\d\s]{4,})\s*(?:₽|руб)", txt) for p in p if p]
+            price = max(prices) if prices else 0
+            if not price:
+                continue
+            nights_m = re.search(r"(\d+)\s*ноч", txt)
+            city_m = re.search(r"(?:вылет\s+из|из)\s+([А-ЯЁ][а-яё-]+)", txt)
+            out.append(_norm(
+                txt[:80], f"TG @{ch}", price=price,
+                nights=int(nights_m.group(1)) if nights_m else 0,
+                resort=city_m.group(1) if city_m else "",
+                date_from=_month(txt), url=f"https://t.me/{ch}", text=txt[:900]))
+    return out
+
+
+SOURCES = [
+    ("Tourvisor", lambda cfg: tourvisor_hot()),
+    ("Слетать.ру", lambda cfg: sletat_hot()),
+    ("Level.Travel", lambda cfg: level_travel_hot()),
+    ("Telegram", lambda cfg: tg_channels(cfg.get("channels") or [])),
+]
+
+
+def collect(channels=None):
+    channels = channels if channels is not None else []
+    raw = []
+    status = {}
+
+    def run(item):
+        name, fn = item
+        try:
+            return name, fn({"channels": channels}), None
+        except Exception as e:
+            log.exception("source %s failed", name)
+            return name, [], str(e)
+
+    with ThreadPoolExecutor(max_workers=len(SOURCES)) as ex:
+        for name, items, err in ex.map(run, SOURCES):
+            status[name] = f"ошибка: {err}" if err else len(items)
+            raw.extend(items)
+    # фильтр направлений + дедуп
+    seen = set()
+    good = []
+    for o in raw:
+        if not _relevant(o):
+            continue
+        key = (o["hotel"].lower(), o["country"].lower(), o["price"])
+        if key in seen:
+            continue
+        seen.add(key)
+        good.append(o)
+    return good, status
+
+
+def analyse(offers):
+    """Отбираем лучшее: по направлению, по скидке, по цене за ночь, семья/1/2."""
+    result = {"by_direction": {}, "best_discount": [], "cheapest_per_person": [],
+              "family": [], "solo": [], "couple": [], "count": len(offers)}
+    if not offers:
+        return result
+    for o in sorted(offers, key=lambda x: x["per_night_person"] or 10 ** 9):
+        d = (o["country"] or o["resort"] or "Другое").strip()
+        lst = result["by_direction"].setdefault(d, [])
+        if len(lst) < 2:
+            lst.append(o)
+    result["best_discount"] = sorted(
+        [o for o in offers if o["discount"]], key=lambda x: -x["discount"])[:5]
+    result["cheapest_per_person"] = sorted(
+        [o for o in offers if o["per_person"]], key=lambda x: x["per_person"])[:5]
+    result["family"] = sorted([o for o in offers if o["kids"] or "дет" in o["text"].lower()],
+                              key=lambda x: x["per_person"] or 10 ** 9)[:3]
+    result["solo"] = sorted([o for o in offers if o["adults"] == 1],
+                            key=lambda x: x["price"])[:3]
+    result["couple"] = sorted([o for o in offers if o["adults"] == 2 and not o["kids"]],
+                              key=lambda x: x["per_person"] or 10 ** 9)[:3]
+    return result
+
+
+def short_line(o):
+    bits = [f"{o['hotel'] or 'отель'}"]
+    if o["stars"]:
+        bits[0] = f"{o['stars']}* {bits[0]}"
+    loc = ", ".join(x for x in (o["country"], o["resort"]) if x)
+    if loc:
+        bits.append(loc)
+    if o["nights"]:
+        bits.append(f"{o['nights']} ноч.")
+    if o["meal"]:
+        bits.append(o["meal"])
+    if o["date_from"]:
+        bits.append(f"выезд {o['date_from']}")
+    people = o["adults"] + len(o["kids"])
+    bits.append(f"{o['price']:,} ₽".replace(",", " ") + (f" на {people}" if people > 1 else "") +
+                (f" ({o['discount']}%)" if o["discount"] else ""))
+    bits.append(f"[{o['source']}]")
+    return " · ".join(bits)
