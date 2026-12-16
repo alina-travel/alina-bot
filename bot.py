@@ -21,7 +21,7 @@ DB = "/data/bot.db" if HAS_VOLUME else "bot.db"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_KEY = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
 
-если в Railway задать OPENROUTER_MODEL — берётся он; иначе openrouter/free + автоподбор бесплатных
+#если в Railway задать OPENROUTER_MODEL — берётся он; иначе openrouter/free + автоподбор бесплатных
 OPENROUTER_MODEL = (os.environ.get("OPENROUTER_MODEL") or "").strip()
 FREE_MODELS_CACHE = []
 
