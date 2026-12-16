@@ -1,7 +1,8 @@
-import os, re, sqlite3, logging
+import os, re, json, sqlite3, logging, asyncio, urllib.request, urllib.error
 from datetime import datetime, date, time as dtime, timedelta, timezone
 
 from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from telegram.constants import ChatAction
 from telegram.ext import (Application, CommandHandler, ConversationHandler,
                           MessageHandler, filters, ContextTypes)
 
@@ -15,6 +16,113 @@ ADMIN_USER = (os.environ.get("ADMIN_USER") or "alina8961").lower()
 HAS_VOLUME = os.path.isdir("/data")
 DB = "/data/bot.db" if HAS_VOLUME else "bot.db"
 
+# ---------- ИИ ----------
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_KEY = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+
+# если в Railway задать OPENROUTER_MODEL — берётся он, иначе перебираем бесплатные
+AI_MODELS = []
+for _m in [
+    (os.environ.get("OPENROUTER_MODEL") or "").strip(),
+    "openrouter/free",
+    "deepseek/deepseek-chat-v3-0324:free",
+    "meta-llama/llama-3.3-70b-instruct:free",
+    "qwen/qwen-2.5-72b-instruct:free",
+    "google/gemini-2.0-flash-exp:free",
+]:
+    if _m and _m not in AI_MODELS:
+        AI_MODELS.append(_m)
+
+# рефка Авиасейлс (если положишь в Railway переменную AVIASALES_REF — бот будет её вставлять)
+AVIASALES_REF = (os.environ.get("AVIASALES_REF") or "").strip()
+
+# сюда можно вписать 2–3 своих поста (между тройными кавычками), чтобы бот подражал тону
+STYLE_EXAMPLES = """
+"""
+
+SYSTEM_PROMPT = """Ты пишешь посты для Алины — турагента, которая ведёт Instagram и Telegram-канал про путешествия. Она подбирает туры, отели и билеты, любит живую речь и терпеть не может канцелярит.
+
+Голос:
+- разговорно, по-дружески, как своим подписчикам;
+- первая строка — цепляющий крючок: боль, вопрос или неожиданный факт (например: «Пять ночей в Турции дешевле, чем неделя в Сочи — и это не шутка»);
+- короткие абзацы по 1–3 предложения, без воды;
+- эмодзи по делу, 3–6 на пост, не в каждой строке;
+- никаких «уважаемые клиенты», «наша компания предлагает», «в рамках акции»;
+- факты только те, что дала Алина. Не выдумывай цены, даты, названия отелей и скидки. Если чего-то нет — пиши «цена по запросу» или [ЦЕНА];
+- не обещай того, чего нет.
+
+Формат ответа — строго такой, без лишних слов:
+
+📱 INSTAGRAM
+<пост 700–1100 знаков: первая строка-крючок, 3–5 абзацев, в конце призыв к действию — написать в личку или в комментарии>
+
+✈️ TELEGRAM
+<пост 400–700 знаков, чуть короче и суше, чем в инсте>
+
+#️⃣ ХЭШТЕГИ
+<8–12 хэштегов через пробел, с решёткой>
+
+🎬 REELS
+<идея ролика: 3–4 кадра и что написать на экране>
+"""
+if AVIASALES_REF:
+    SYSTEM_PROMPT += ("\n\nРеферальная ссылка Авиасейлс: " + AVIASALES_REF +
+                      "\nВставляй её, когда в посте речь про билеты: в Telegram — обязательно, в Instagram — если уместно.")
+else:
+    SYSTEM_PROMPT += ("\n\nСсылки на билеты не вставляй. Если по смыслу нужна ссылка — пиши: "
+                      "«ссылки на билеты и туры — в шапке профиля».")
+if STYLE_EXAMPLES.strip():
+    SYSTEM_PROMPT += "\n\nПримеры постов Алины — подражай ритму и тону:\n" + STYLE_EXAMPLES.strip()
+
+
+def _openrouter(messages, temperature=0.85):
+    if not OPENROUTER_KEY:
+        raise RuntimeError("в Railway не задан OPENROUTER_API_KEY")
+    last = "нет ответа"
+    for model in AI_MODELS:
+        payload = json.dumps({
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": 1500,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            OPENROUTER_URL, data=payload,
+            headers={
+                "Authorization": "Bearer " + OPENROUTER_KEY,
+                "Content-Type": "application/json",
+                "HTTP-Referer": "https://t.me/Bazahotelsbot",
+                "X-Title": "Bazahotels bot",
+            })
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            choices = data.get("choices") or []
+            text = ((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
+            if text:
+                log.info("AI ok: %s", model)
+                return text
+            last = "пустой ответ"
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "ignore")[:200]
+            except Exception:
+                pass
+            log.warning("AI %s HTTP %s: %s", model, e.code, body)
+            last = "HTTP %s" % e.code
+            if e.code in (401, 402):
+                break
+        except Exception as e:
+            log.warning("AI %s error: %s", model, e)
+            last = str(e)
+    raise RuntimeError(last)
+
+
+async def ai(messages, temperature=0.85):
+    return await asyncio.to_thread(_openrouter, messages, temperature)
+
+
 TAGS = [
     "👶 с малышами", "👨👩👧 семейный", "💍 молодожёны", "🔞 18+", "🎉 молодёжный",
     "🤫 тихий", "🍸 тусовки рядом", "🏙 оживлённый центр",
@@ -25,13 +133,16 @@ TAGS = [
 ]
 
 MAIN_KB = ReplyKeyboardMarkup(
-    [["🏨 Отели", "👥 Клиенты"], ["⏰ Напоминалки"]], resize_keyboard=True)
+    [["🏨 Отели", "👥 Клиенты"], ["⏰ Напоминалки", "🎨 Контент"]], resize_keyboard=True)
 HOTEL_KB = ReplyKeyboardMarkup(
     [["➕ Добавить отель", "📋 Все отели"], ["🔍 Поиск", "◀️ Меню"]], resize_keyboard=True)
 CLIENT_KB = ReplyKeyboardMarkup(
     [["➕ Добавить клиента", "📋 Все клиенты"], ["◀️ Меню"]], resize_keyboard=True)
 REM_KB = ReplyKeyboardMarkup(
     [["➕ Добавить напоминание", "📋 Напоминания"], ["◀️ Меню"]], resize_keyboard=True)
+CONTENT_KB = ReplyKeyboardMarkup(
+    [["🔄 Ещё вариант", "✂️ Короче"], ["💾 Сохранить", "🎨 Новая тема"],
+     ["📋 Сохранённые", "◀️ Меню"]], resize_keyboard=True)
 CANCEL_KB = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 
 (H_RESORT, H_NAME, H_STARS, H_PRICE, H_NIGHTS, H_URL, H_NOTE, H_TAGS) = range(8)
@@ -41,7 +152,7 @@ CANCEL_KB = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 (S_Q,) = (50,)
 
 # ловим кнопки по словам, без эмодзи — тогда смена эмодзи ничего не ломает
-NAV_RE = r"(Меню|Отели|Клиенты|Напоминалки)"
+NAV_RE = r"(Меню|Отели|Клиенты|Напоминалки|Контент)"
 m_text = filters.TEXT & ~filters.COMMAND & ~filters.Regex(r"Отмена")
 
 
@@ -67,6 +178,8 @@ def init_db():
     CREATE TABLE IF NOT EXISTS reminders(
         id INTEGER PRIMARY KEY AUTOINCREMENT, what TEXT, rdate TEXT, rtime TEXT,
         client TEXT, contact TEXT, note TEXT, done INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS content(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT, text TEXT, created TEXT);
     """)
     con.commit()
     con.close()
@@ -155,15 +268,23 @@ async def ask(update, text):
     await update.message.reply_text(text, reply_markup=CANCEL_KB)
 
 
+def ct_stop(context):
+    ct = context.user_data.get("ct")
+    if ct:
+        ct["wait"] = False
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update):
         return
     set_setting("chat_id", str(update.effective_chat.id))
+    ct_stop(context)
     await update.message.reply_text(
         "Привет, Алина 👋\n\n"
         "🏨 Отели — копилка с заметками и категориями\n"
         "👥 Клиенты — кто когда летит, трансфер, оплата\n"
-        "⏰ Напоминалки — что и когда сделать\n\n"
+        "⏰ Напоминалки — что и когда сделать\n"
+        "🎨 Контент — посты для Инсты, ТГ и идея рилса\n\n"
         "Выбирай кнопку внизу.",
         reply_markup=MAIN_KB)
 
@@ -174,6 +295,7 @@ async def whoami(update, context):
 
 
 async def cancel(update, context):
+    ct_stop(context)
     await update.message.reply_text("Отменила. Что дальше?", reply_markup=MAIN_KB)
     return ConversationHandler.END
 
@@ -191,12 +313,15 @@ async def menu(update, context):
     if not await guard(update):
         return
     t = (update.message.text or "")
+    ct_stop(context)
     if "Отели" in t:
         await hotels_list(update)
     elif "Клиент" in t:
         await clients_list(update)
     elif "Напоминал" in t:
         await reminders_list(update)
+    elif "Контент" in t:
+        await ct_prompt(update, context)
     else:
         await start(update, context)
 
@@ -235,6 +360,7 @@ async def hotels_list(update: Update, context=None):
 
 
 async def h_start(update, context):
+    ct_stop(context)
     context.user_data["h"] = {}
     await ask(update, "Курорт? (Ката, Кемер, Пхукет…)\n\nВыйти можно кнопкой «❌ Отмена».")
     return H_RESORT
@@ -300,6 +426,7 @@ async def h_tags(update, context):
 # ---------- ПОИСК ----------
 
 async def s_start(update, context):
+    ct_stop(context)
     await ask(update, "Что ищем? Можно несколько слов: «Ката тихий» или «Кемер бассейн»")
     return S_Q
 
@@ -376,6 +503,7 @@ async def clients_list(update: Update, context=None):
 
 
 async def c_start(update, context):
+    ct_stop(context)
     context.user_data["c"] = {}
     await ask(update, "Имя клиента?")
     return C_NAME
@@ -519,6 +647,7 @@ async def reminders_list(update: Update, context=None):
 
 
 async def r_start(update, context):
+    ct_stop(context)
     context.user_data["r"] = {}
     await ask(update, "Что сделать? (позвонить Ирине, доплата)")
     return R_WHAT
@@ -583,6 +712,108 @@ async def r_note(update, context):
     return ConversationHandler.END
 
 
+# ---------- КОНТЕНТ ----------
+
+async def ct_prompt(update, context):
+    context.user_data.setdefault("ct", {})["wait"] = True
+    await ask(update,
+              "🎨 О чём пост? Напиши тему, страну или отель.\n\n"
+              "Например: «Турция в мае с детьми» или «почему Хайнань дешевле Пхукета».")
+
+
+async def ct_input(update, context):
+    ct = context.user_data.get("ct") or {}
+    if not ct.get("wait"):
+        return
+    topic = (update.message.text or "").strip()
+    if len(topic) < 3:
+        await ask(update, "Слишком коротко. Напиши тему чуть подробнее.")
+        return
+    ct["wait"] = False
+    ct["topic"] = topic
+    ct["text"] = ""
+    context.user_data["ct"] = ct
+    await ct_generate(update, context, topic, mode="new")
+
+
+async def ct_generate(update, context, topic, mode="new", prev=None):
+    try:
+        await update.message.chat.send_action(ChatAction.TYPING)
+    except Exception:
+        pass
+    msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if mode == "more":
+        user = (f"Тема поста: {topic}\n\nСделай ДРУГОЙ вариант: другой заголовок-крючок, "
+                f"другая подача. Прошлый не повторяй.")
+        temp = 0.95
+    elif mode == "short":
+        user = (f"Тема поста: {topic}\n\nВот прошлый текст:\n{prev}\n\n"
+                f"Сократи: Instagram до 450–550 знаков, Telegram до 250–350 знаков. "
+                f"Крючок оставь, смысл не теряй. Формат тот же.")
+        temp = 0.6
+    else:
+        user = f"Тема поста: {topic}"
+        temp = 0.85
+    msgs.append({"role": "user", "content": user})
+    try:
+        text = await ai(msgs, temp)
+    except Exception as e:
+        log.warning("content ai error: %s", e)
+        await update.message.reply_text(
+            f"😔 ИИ не ответил ({e}).\nПопробуй «🔄 Ещё вариант» или новую тему.",
+            reply_markup=CONTENT_KB)
+        return
+    context.user_data.setdefault("ct", {})["text"] = text
+    await update.message.reply_text(text[:4000], reply_markup=CONTENT_KB)
+
+
+async def ct_more(update, context):
+    ct = context.user_data.get("ct") or {}
+    if not ct.get("topic"):
+        await ct_prompt(update, context)
+        return
+    await ct_generate(update, context, ct["topic"], mode="more")
+
+
+async def ct_shorter(update, context):
+    ct = context.user_data.get("ct") or {}
+    if not ct.get("text"):
+        await ct_prompt(update, context)
+        return
+    await ct_generate(update, context, ct.get("topic") or "", mode="short", prev=ct["text"])
+
+
+async def ct_save(update, context):
+    ct = context.user_data.get("ct") or {}
+    if not ct.get("text"):
+        await update.message.reply_text("Пока нечего сохранять — сначала дай тему.",
+                                        reply_markup=CONTENT_KB)
+        return
+    con = db()
+    con.execute("INSERT INTO content(topic,text,created) VALUES(?,?,?)",
+                (ct.get("topic") or "", ct["text"],
+                 datetime.now().isoformat(timespec="seconds")))
+    con.commit()
+    con.close()
+    await update.message.reply_text("💾 Сохранила ✅\nНовый пост — кнопка «🎨 Новая тема».",
+                                    reply_markup=CONTENT_KB)
+
+
+async def content_list(update, context=None):
+    con = db()
+    rows = con.execute("SELECT * FROM content ORDER BY id DESC LIMIT 5").fetchall()
+    con.close()
+    if not rows:
+        await update.message.reply_text("Сохранённых постов пока нет.",
+                                        reply_markup=CONTENT_KB)
+        return
+    for i, r in enumerate(rows):
+        head = "🗂 {} · {}\n\n".format(fmt_date((r["created"] or "")[:10]), r["topic"])
+        body = (r["text"] or "")[:3400]
+        kb = CONTENT_KB if i == len(rows) - 1 else None
+        await update.message.reply_text(head + body, reply_markup=kb)
+
+
 # ---------- РАССЫЛКИ ----------
 
 async def daily_check(context: ContextTypes.DEFAULT_TYPE):
@@ -637,6 +868,8 @@ def main():
     if not HAS_VOLUME:
         log.warning("Папка /data не найдена — база во временном файле, "
                     "при пересборке может стереться")
+    if not OPENROUTER_KEY:
+        log.warning("OPENROUTER_API_KEY не задан — раздел «Контент» не будет работать")
     app = Application.builder().token(TOKEN).build()
 
     FALLBACKS = [CommandHandler("cancel", cancel),
@@ -700,7 +933,13 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"Все\s+отели"), hotels_list))
     app.add_handler(MessageHandler(filters.Regex(r"Все\s+клиенты"), clients_list))
     app.add_handler(MessageHandler(filters.Regex(r"Напоминани"), reminders_list))
+    app.add_handler(MessageHandler(filters.Regex(r"Сохранённые"), content_list))
+    app.add_handler(MessageHandler(filters.Regex(r"Ещё\s+вариант"), ct_more))
+    app.add_handler(MessageHandler(filters.Regex(r"Короче"), ct_shorter))
+    app.add_handler(MessageHandler(filters.Regex(r"Сохранить"), ct_save))
+    app.add_handler(MessageHandler(filters.Regex(r"Новая\s+тема"), ct_prompt))
     app.add_handler(MessageHandler(filters.Regex(NAV_RE), menu))
+    app.add_handler(MessageHandler(m_text, ct_input))
 
     if app.job_queue:
         app.job_queue.run_daily(daily_check,
