@@ -43,7 +43,18 @@ def _int(s):
 
 
 def _month(date_str):
-    m = re.search(r"(\d{1,2})\s*([а-яА-Я]{3,})", date_str or "")
+    date_str = date_str or ""
+    d = re.search(r"(?<!\d)(\d{1,2})[.](\d{1,2})(?:[.](\d{2,4}))?", date_str)
+    if d:
+        day, mon = int(d.group(1)), int(d.group(2))
+        year = int(d.group(3)) if d.group(3) else (2027 if mon < datetime.now().month else 2026)
+        if year < 100:
+            year += 2000
+        try:
+            return datetime(year, mon, day).date().isoformat()
+        except ValueError:
+            pass
+    m = re.search(r"(\d{1,2})\s*([а-яА-Я]{3,})", date_str)
     if not m:
         return None
     mon = MONTHS.get(m.group(2).lower()[:3])
@@ -56,13 +67,44 @@ def _month(date_str):
         return None
 
 
+ALLOWED_STARS = {"3", "4", "5"}
+
+
+def detect_direction(text):
+    """Возвращает (страна, курорт) по тексту или None."""
+    t = (text or "").lower()
+    pairs = [("ОАЭ", ("оаэ", "эмираты", "дубай", "абу-даби", "абу даби")),
+             ("Китай", ("хайнань", "санья")),
+             ("Турция", ("турция", "анталья", "анталия", "стамбул", "бодрум", "кемер", "сиде", "алания")),
+             ("Египет", ("египет", "хургада", "шарм", "марса алам")),
+             ("Вьетнам", ("вьетнам", "нячанг", "фукуок", "фантхиет")),
+             ("Таиланд", ("таиланд", "пхукет", "бангкок", "паттайя", "самуи")),
+             ("Индия", ("гоа", "индия")),
+             ("Шри-Ланка", ("шри-ланка", "шри ланка", "коломбо")),
+             ("Сейшелы", ("сейшелы", "сейшел")),
+             ("Мальдивы", ("мальдивы", "мальдив")),
+             ("Маврикий", ("маврикий",)),
+             ("Танзания", ("занзибар",))]
+    for country, keys in pairs:
+        for k in keys:
+            if k in t:
+                return country
+    return None
+
+
 def _relevant(o):
-    hay = " ".join(str(o.get(k) or "") for k in ("country", "resort", "hotel", "text")).lower()
     if not o.get("price"):
         return False
-    if o.get("country"):
-        return any(d.lower() in hay for d in DIRECTIONS)
-    return any(d.lower() in hay for d in DIRECTIONS)
+    if str(o.get("stars") or "") not in ALLOWED_STARS:
+        return False
+    hay = " ".join(str(o.get(k) or "") for k in ("country", "resort", "hotel", "text"))
+    if not detect_direction(hay):
+        return False
+    if not o.get("country"):
+        found = detect_direction(hay)
+        if found:
+            o["country"] = found
+    return True
 
 
 def _norm(name, source, **kw):
@@ -202,16 +244,25 @@ def tg_channels(channels):
             txt = unescape(re.sub(r"<[^>]+>", "", txt)).strip()
             if len(txt) < 20:
                 continue
-            prices = [_int(p) for p in re.findall(r"(?:₽|руб\.?|р\.)\s*([\d\s]{4,})|([\d\s]{4,})\s*(?:₽|руб)", txt) for p in p if p]
-            price = max(prices) if prices else 0
+            stars_m = re.search(r"(\d)\s*(?:\*|★|звезд)", txt)
+            if not stars_m or stars_m.group(1) not in ALLOWED_STARS:
+                continue
+            direction = detect_direction(txt)
+            if not direction:
+                continue
+            raw_prices = re.findall(r"(\d[\d\s]{3,})\s*(?:₽|руб\.?|р\.)", txt)
+            prices = [_int(p) for p in raw_prices]
+            prices = [p for p in prices if 10000 <= p <= 2000000]
+            price = min(prices) if prices else 0
             if not price:
                 continue
-            nights_m = re.search(r"(\d+)\s*ноч", txt)
-            city_m = re.search(r"(?:вылет\s+из|из)\s+([А-ЯЁ][а-яё-]+)", txt)
+            nights_m = re.search(r"(\d+)\s*(?:ноч|ночей|нч)", txt)
+            hm = re.search(r"(?:отель|hotel|отеля)\s+([A-ZА-ЯЁ][^\n,.]{2,45})", txt)
+            hotel = hm.group(1).strip() if hm else (txt.split("\n")[0][:60])
             out.append(_norm(
-                txt[:80], f"TG @{ch}", price=price,
+                hotel, f"TG @{ch}", country=direction, hotel=hotel,
+                stars=stars_m.group(1), price=price,
                 nights=int(nights_m.group(1)) if nights_m else 0,
-                resort=city_m.group(1) if city_m else "",
                 date_from=_month(txt), url=f"https://t.me/{ch}", text=txt[:900]))
     return out
 

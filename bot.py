@@ -973,24 +973,66 @@ def _fmt_o(o, n=None):
     return line
 
 
+def _hash_tags(o):
+    base = {"Турция": "#турция #анталья", "Египет": "#египет #хургада", "ОАЭ": "#оаэ #дубай",
+            "Таиланд": "#таиланд #пхукет", "Вьетнам": "#вьетнам #нячанг", "Индия": "#гоа #индия",
+            "Шри-Ланка": "#шриланка", "Мальдивы": "#мальдивы", "Китай": "#хайнань #китай",
+            "Сейшелы": "#сейшелы", "Маврикий": "#маврикий", "Танзания": "#занзибар"}
+    tags = base.get(o.get("country") or "", "") + " #горящиепутешествия #туры #отпуск #travel"
+    return " ".join(dict.fromkeys(tags.split()))
+
+
+def _manual_posts(a):
+    """Готовые пост для TG, пост для Instagram и сценарий Reels без ИИ."""
+    top = (a.get("cheapest_per_person") or a.get("best_discount") or
+           [x for lst in a.get("by_direction", {}).values() for x in lst])[:2]
+    if not top:
+        return ""
+    o = top[0]
+    loc = ", ".join(x for x in (o.get("country"), o.get("resort")) if x) or "море"
+    stars = f"{o['stars']}* " if o.get("stars") else ""
+    ppl = (o.get("adults") or 2) + len(o.get("kids") or [])
+    pp = f" — {o['per_person']:,} ₽ с человека".replace(",", " ") if o.get("per_person") and ppl > 1 else ""
+    base = (f"{stars}{o['hotel']}, {loc}\n"
+            f"{o.get('nights') or '?'} ночей, {o.get('meal') or 'питание по выбору'}, "
+            f"выезд {str(o.get('date_from') or '')[:10]}\n"
+            f"💰 {o['price']:,} ₽ на {ppl}{pp}".replace(",", " ") +
+            (f" (скидка {o['discount']}%)" if o.get("discount") else "") +
+            f"\n🔗 {o.get('url') or ''}")
+    ig = (f"Хочешь на море по цене кофе с собой? ☕️\n\n{base}\n\n"
+          f"Мест мало — бронируй сразу, пока цена не улетела ✈️\n"
+          f"Пиши «хочу» в личку — подберу под твои даты 💌\n\n{_hash_tags(o)}")
+    tg = (f"🔥 {stars}{o['hotel']}, {loc}\n{base}\n\n"
+          f"Пиши в личку — подберу и забронирую 💌\n"
+          f"Билеты ищи здесь: https://www.aviasales.ru/?marker={AVIASALES_MARKER}")
+    reels = (f"🎬 REELS (15–20 сек)\n"
+             f"Кадр 1 (0–3 с): красивый пляж/бассейн отеля — текст на экране: «Турция от {o['price']:,} ₽!»\n"
+             f"Кадр 2 (3–8 с): фото номера/отеля {stars}{o['hotel']} — текст: «{loc}, {o.get('nights') or '?'} ночей, {o.get('meal') or ''}»\n"
+             f"Кадр 3 (8–13 с): цена крупно — «{o['price']:,} ₽{' на ' + str(ppl) if ppl > 1 else ''}{', скидка ' + str(o['discount']) + '%' if o.get('discount') else ''}»\n"
+             f"Кадр 4 (13–18 с): ты или вид отеля — текст: «Пиши «хочу» в личку»\n"
+             f"Трек: трендовый летний, субтитры крупным шрифтом.").replace(",", " ")
+    return "\n\n📱 INSTAGRAM\n" + ig + "\n\n✈️ TELEGRAM\n" + tg + "\n\n" + reels
+
+
 def _manual_digest(a, total):
     """Детерминированная подборка, если ИИ недоступен."""
-    lines = [f"🔥 Выгодные туры на {today_local().strftime('%d.%m.%Y')}", ""]
+    lines = [f"🔥 ВЫГОДНО СЕГОДНЯ · {today_local().strftime('%d.%m.%Y')}", ""]
     lines.append("💸 Лучшие по цене за человека:")
-    for o in a["cheapest_per_person"][:4]:
+    for o in a["cheapest_per_person"][:3]:
         lines.append(_fmt_o(o, 1))
     if a["best_discount"]:
         lines.append("\n🏷 Лучшие скидки:")
-        for o in a["best_discount"][:3]:
+        for o in a["best_discount"][:2]:
             lines.append(_fmt_o(o, 1))
     dirs = sorted(a["by_direction"].items(),
-                  key=lambda kv: kv[1][0]["per_night_person"] if kv[1] else 10 ** 9)[:6]
+                  key=lambda kv: kv[1][0]["per_night_person"] if kv[1] else 10 ** 9)[:4]
     for d, lst in dirs:
         lines.append(f"\n🌍 {d}:")
-        for o in lst:
-            lines.append(_fmt_o(o, 1))
+        lines.append(_fmt_o(lst[0], 1))
+    lines.append("\n💡 ГДЕ ВЫГОДНЕЕ: цены указаны на двоих; на одного одноместное размещение "
+                 "обычно дороже на 30–50%, с детьми — уточняй возраст, скажу точную цену в личке.")
     lines.append(f"\nВсего разобрала {total} предложений.")
-    return "\n".join(lines)
+    return "\n".join(lines) + "\n" + _manual_posts(a)
 
 
 DIGEST_PROMPT = """Ты — ассистент турагента Алины. Тебе дали реальные туры, собранные из агрегаторов (Турвизор, Слетать.ру, Level.Travel) и телеграм-каналов на сегодня. Вылет из Москвы.
