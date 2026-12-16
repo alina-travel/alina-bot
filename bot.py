@@ -901,3 +901,65 @@ states={
 C_NAME: [nav_handler(), MessageHandler(m_text, c_name)],
 C_DEP: [nav_handler(), MessageHandler(m_text, c_dep)],
 C_DEPT:
+C_ARR: [nav_handler(), MessageHandler(m_text, c_arr)],
+            C_ARRT: [nav_handler(), MessageHandler(m_text, c_arrt)],
+            C_CHIN: [nav_handler(), MessageHandler(m_text, c_chin)],
+            C_CHINT: [nav_handler(), MessageHandler(m_text, c_chint)],
+            C_CHOUT: [nav_handler(), MessageHandler(m_text, c_chout)],
+            C_HOTEL: [nav_handler(), MessageHandler(m_text, c_hotel)],
+            C_TRANS: [nav_handler(), MessageHandler(m_text, c_trans)],
+            C_PAID: [nav_handler(), MessageHandler(m_text, c_paid)],
+            C_DUE: [nav_handler(), MessageHandler(m_text, c_due)],
+            C_CONTACT: [nav_handler(), MessageHandler(m_text, c_contact)],
+            C_NOTE: [nav_handler(), MessageHandler(m_text, c_note)],
+        },
+        fallbacks=FALLBACKS,
+    )
+    conv_r = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex(r"Добавить\s+напоминание"), r_start)],
+        states={
+            R_WHAT: [nav_handler(), MessageHandler(m_text, r_what)],
+            R_DATE: [nav_handler(), MessageHandler(m_text, r_date)],
+            R_TIME: [nav_handler(), MessageHandler(m_text, r_time)],
+            R_CLIENT: [nav_handler(), MessageHandler(m_text, r_client)],
+            R_NOTE: [nav_handler(), MessageHandler(m_text, r_note)],
+        },
+        fallbacks=FALLBACKS,
+    )
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("whoami", whoami))
+    app.add_handler(conv_h)
+    app.add_handler(conv_s)
+    app.add_handler(conv_c)
+    app.add_handler(conv_r)
+    app.add_handler(MessageHandler(filters.Regex(r"Все\s+отели"), hotels_list))
+    app.add_handler(MessageHandler(filters.Regex(r"Все\s+клиенты"), clients_list))
+    app.add_handler(MessageHandler(filters.Regex(r"Напоминания"), reminders_list))
+    app.add_handler(MessageHandler(filters.Regex(r"Ещё\s+вариант"), ct_more))
+    app.add_handler(MessageHandler(filters.Regex(r"Короче"), ct_shorter))
+    app.add_handler(MessageHandler(filters.Regex(r"Сохранить"), ct_save))
+    app.add_handler(MessageHandler(filters.Regex(r"Новая\s+тема"), ct_prompt))
+    app.add_handler(MessageHandler(filters.Regex(r"Сохранённые"), content_list))
+    app.add_handler(MessageHandler(filters.Regex(r"Отмена"), cancel_plain))
+    app.add_handler(MessageHandler(filters.Regex(NAV_RE), menu))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ct_input))
+    app.add_error_handler(on_error)
+
+    if app.job_queue:
+        app.job_queue.run_daily(daily_check, time=dtime(7, 0, tzinfo=timezone.utc))
+        log.info("Напоминания: ежедневно 07:00 UTC")
+    else:
+        log.warning("JobQueue не установлен — напоминания не работают "
+                    "(нужен пакет python-telegram-bot[job-queue])")
+
+    log.info("Бот запущен")
+    app.run_polling(drop_pending_updates=True)
+
+
+async def on_error(update, context):
+    log.error("Ошибка: %s", context.error)
+
+
+if __name__ == "__main__":
+    main()
