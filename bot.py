@@ -1,5 +1,5 @@
 
-import os, re, json, sqlite3, logging, asyncio, urllib.request, urllib.error
+import os, re, json, sqlite3, logging, asyncio, time, urllib.request, urllib.error
 from datetime import datetime, date, time as dtime, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
@@ -8,6 +8,7 @@ from telegram import (Update, ReplyKeyboardMarkup, ReplyKeyboardRemove,
 from telegram.constants import ChatAction
 from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHandler, CommandHandler,
                           ConversationHandler, MessageHandler, filters, ContextTypes)
+import carousel
 import offers
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -234,6 +235,12 @@ CANCEL_KB = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 
 NAV_RE = r"^(?:◀️\s*Меню|🏨\s*Отели|👥\s*Клиенты|⏰\s*Напоминалки|🎨\s*Контент)$"
 DIGEST_RE = r"^(?:🔥\s*)?Подборка\s+дня$"
+TOPICS = {
+    "ny": "Куда поехать на Новый год?",
+    "xmas": "Куда поехать на Рождество?",
+    "may": "Куда поехать на майские?",
+    "week": "Подборка недели: куда поехать выгодно?",
+}
 CANCEL_RE = r"^(?:❌\s*)?Отмена$"
 m_text = filters.TEXT & ~filters.COMMAND & ~filters.Regex(CANCEL_RE)
 
@@ -263,6 +270,12 @@ CREATE TABLE IF NOT EXISTS content(
 CREATE TABLE IF NOT EXISTS digests(
     id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT, text TEXT);
 """)
+    for _col in ("parts TEXT", "meta TEXT", "kind TEXT", "country TEXT"):
+        try:
+            con.execute("ALTER TABLE digests ADD COLUMN " + _col)
+        except Exception:
+            pass
+    con.commit()
     con.commit()
     con.close()
 
@@ -1056,11 +1069,13 @@ def _manual_posts(a, items, kind="all", country="all"):
     return "\n\n📱 INSTAGRAM\n" + ig + "\n\n✈️ TELEGRAM\n" + tg + "\n\n" + reels
 
 
-def _manual_digest(a, items, kind="all", country="all", total=0):
+def _manual_digest(a, items, kind="all", country="all", total=0, topic=""):
     """Детерминированная подборка, если ИИ недоступен."""
     title = offers.KIND_TITLES.get(kind or "all", "")
     where = "" if country in ("all", "top10", None) else f" · {country}"
-    lines = [f"🔥 ВЫГОДНО СЕГОДНЯ · {today_local().strftime('%d.%m.%Y')}{where}", ""]
+    head_title = TOPICS.get(topic) or "🔥 ВЫГОДНО СЕГОДНЯ"
+    lines = [f"{head_title} · {today_local().strftime('%d.%m.%Y')}{where}".strip(),
+             "✈️ Вылет из Москвы", ""]
     if kind and kind != "all":
         lines.append(f"👥 Подборка: {title} (цены с пометкой «≈ оценка» — ориентир, точную скажу в личке)")
     if not items:
@@ -1143,12 +1158,12 @@ def _voice_hint():
     return ""
 
 
-async def make_digest(kind="all", country="all"):
+async def make_digest(kind="all", country="all", topic=""):
     """Собирает туры и генерирует подборку + посты. Возвращает (текст, инфо)."""
     offers_list, status = await asyncio.to_thread(offers.collect, TG_CHANNELS)
     sources_info = ", ".join(f"{k}: {v}" for k, v in status.items())
     if not offers_list:
-        return (f"😔 Сегодня не смогла собрать туры.\nИсточники: {sources_info}", sources_info, [])
+        return (f"😔 Сегодня не смогла собрать туры.\nИсточники: {sources_info}", sources_info, [], {})
 
     items = offers.filter_offers(offers_list, country=country, kind=kind)
     a = offers.analyse(items)
@@ -1158,7 +1173,7 @@ async def make_digest(kind="all", country="all"):
     head = f"Запрос: {where}; тип: {title}."
     if not items:
         return (f"😔 По запросу «{where} · {title}» сегодня предложений нет.\n"
-                f"Источники: {sources_info}", sources_info, [])
+                f"Источники: {sources_info}", sources_info, [], {})
 
     pool, seen = [], set()
     candidates = (a["cheapest_per_person"] + a["best_discount"] +
@@ -1183,6 +1198,8 @@ async def make_digest(kind="all", country="all"):
             f"({o['per_person']} ₽/чел, {o['per_night_person']} ₽/ночь/чел) | "
             f"для запроса: {e['total']} ₽ {e['label']} | "
             f"скидка {o['discount']}% | {o['source']} | {o['url']}")
+    if topic and TOPICS.get(topic):
+        head = f"Тема подборки: «{TOPICS[topic]}».\n" + head
     user_prompt = (f"Сегодня {today_local().strftime('%d.%m.%Y')}. {head}\n"
                    f"Собрано предложений: {len(items)} (из {len(offers_list)} по всем направлениям).\n"
                    f"Источники: {sources_info}\n\nТуры:\n" + "\n".join(data_lines))
@@ -1196,7 +1213,7 @@ async def make_digest(kind="all", country="all"):
         text = fix_links(text)
     except Exception as e:
         log.warning("digest ai error: %s", e)
-        text = _manual_digest(a, items, kind, country, len(offers_list))
+        text = _manual_digest(a, items, kind, country, len(offers_list), topic)
         text += f"\n\n(ИИ недоступен: {e} — подборка собрана шаблоном)"
 
     top = []
@@ -1207,7 +1224,52 @@ async def make_digest(kind="all", country="all"):
             break
     await asyncio.to_thread(offers.enrich_photos, top, 4)
     photos = [o for o in top if o.get("photo")]
-    return text, sources_info, photos
+    meta = _carousel_meta(a, items, kind, country, topic)
+    meta["topic"] = topic
+    meta["photos"] = [o["photo"] for o in photos]
+    for i, g in enumerate(meta.get("groups") or []):
+        if not g.get("photo") and meta["photos"]:
+            g["photo"] = meta["photos"][i % len(meta["photos"])]
+    return text, sources_info, photos, meta
+
+
+def _carousel_meta(a, items, kind, country, topic=""):
+    """Данные для карусели: страны -> по 2-3 лучших отеля."""
+    def pack(o):
+        e = offers.estimate(o, kind)
+        return {"stars": o.get("stars") or "", "hotel": o.get("hotel") or "",
+                "resort": o.get("resort") or "", "price": e["total"],
+                "price_note": e["label"], "nights": o.get("nights") or 0,
+                "meal": o.get("meal") or "", "date_from": o.get("date_from") or "",
+                "photo": o.get("photo") or "", "url": o.get("url") or ""}
+
+    groups = []
+    if country and country not in ("all", "top10"):
+        c = offers.COUNTRY_ALIASES.get(country, country)
+        lst = sorted(items, key=lambda x: x.get("per_night_person") or 10 ** 9)[:3]
+    else:
+        lst = None
+        by_dir = a.get("by_direction") or {}
+        for c, arr in by_dir.items():
+            if len(groups) >= 4:
+                break
+            groups.append({"country": c, "hotels": [pack(o) for o in arr[:3]],
+                           "photo": next((o.get("photo") for o in arr if o.get("photo")), ""),
+                           "dates_txt": _dates_txt(arr)})
+        return {"kind": kind, "country": country, "groups": groups}
+    photo = next((o.get("photo") for o in (lst or []) if o.get("photo")), "")
+    groups.append({"country": c, "hotels": [pack(o) for o in (lst or [])],
+                   "photo": photo, "dates_txt": _dates_txt(lst or [])})
+    return {"kind": kind, "country": country, "groups": groups}
+
+
+def _dates_txt(lst):
+    ds = sorted(str(o.get("date_from") or "") for o in lst if o.get("date_from"))
+    if not ds:
+        return ""
+    d1, d2 = ds[0], ds[-1]
+    fmt = lambda d: (d[8:10] + "." + d[5:7]) if len(d) == 10 and d[4] == "-" else d
+    return fmt(d1) if d1 == d2 else f"{fmt(d1)}–{fmt(d2)}"
 
 
 def _split_for_tg(text, size=3800):
@@ -1229,42 +1291,63 @@ def _split_for_tg(text, size=3800):
     return out
 
 
-def digest_kb():
+KIND_BTN = [("solo", "👤 На одного"), ("couple", "👫 На двоих"),
+            ("family", "👨‍👩‍👧 С детьми"), ("momkid", "👩‍👧 Мама + ребёнок до 12")]
+COUNTRY_BTNS = ["Турция", "Египет", "ОАЭ", "Вьетнам", "Таиланд", "Шри-Ланка",
+                "Гоа", "Китай", "Мальдивы", "Сейшелы", "Маврикий"]
+
+
+def digest_kb(kind="all"):
+    def mark(key, text):
+        return ("✅ " if kind == key else "") + text
+
     rows = [
-        [InlineKeyboardButton("👤 На одного", callback_data="dg|solo|all"),
-         InlineKeyboardButton("👫 На двоих", callback_data="dg|couple|all")],
-        [InlineKeyboardButton("👨‍👩‍👧 С детьми", callback_data="dg|family|all"),
-         InlineKeyboardButton("👩‍👧 Мама + ребёнок до 12", callback_data="dg|momkid|all")],
-        [InlineKeyboardButton("Турция", callback_data="dg|all|Турция"),
-         InlineKeyboardButton("Египет", callback_data="dg|all|Египет"),
-         InlineKeyboardButton("ОАЭ", callback_data="dg|all|ОАЭ")],
-        [InlineKeyboardButton("Вьетнам", callback_data="dg|all|Вьетнам"),
-         InlineKeyboardButton("Таиланд", callback_data="dg|all|Таиланд"),
-         InlineKeyboardButton("Шри-Ланка", callback_data="dg|all|Шри-Ланка")],
-        [InlineKeyboardButton("Гоа", callback_data="dg|all|Гоа"),
-         InlineKeyboardButton("Китай", callback_data="dg|all|Китай"),
-         InlineKeyboardButton("Мальдивы", callback_data="dg|all|Мальдивы")],
-        [InlineKeyboardButton("Сейшелы", callback_data="dg|all|Сейшелы"),
-         InlineKeyboardButton("Маврикий", callback_data="dg|all|Маврикий")],
-        [InlineKeyboardButton("🌍 Все направления", callback_data="dg|all|all"),
-         InlineKeyboardButton("🗺 10 стран", callback_data="dg|all|top10")],
+        [InlineKeyboardButton(mark("solo", "👤 На одного"), callback_data="dgs|solo|type"),
+         InlineKeyboardButton(mark("couple", "👫 На двоих"), callback_data="dgs|couple|type")],
+        [InlineKeyboardButton(mark("family", "👨‍👩‍👧 С детьми"), callback_data="dgs|family|type"),
+         InlineKeyboardButton(mark("momkid", "👩‍👧 Мама + ребёнок до 12"), callback_data="dgs|momkid|type")],
     ]
+    row = []
+    for c in COUNTRY_BTNS:
+        row.append(InlineKeyboardButton(c, callback_data=f"dg|{kind}|{c}"))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("🌍 Все направления", callback_data=f"dg|{kind}|all"),
+                 InlineKeyboardButton("🗺 10 стран", callback_data=f"dg|{kind}|top10")])
+    rows.append([InlineKeyboardButton("🎄 Новый год", callback_data=f"dgt|{kind}|ny"),
+                 InlineKeyboardButton("🎁 Рождество", callback_data=f"dgt|{kind}|xmas")])
+    rows.append([InlineKeyboardButton("🌷 Майские", callback_data=f"dgt|{kind}|may"),
+                 InlineKeyboardButton("🗓 Неделя", callback_data=f"dgt|{kind}|week")])
     return InlineKeyboardMarkup(rows)
+
+
+def digest_menu_text(kind="all"):
+    k = offers.KIND_TITLES.get(kind or "all", "")
+    head = "🔥 Подборка туров\n\n"
+    if k:
+        head += f"Тип поездки: {k}. Теперь выбери страну 👇\n"
+    else:
+        head += "Шаг 1 — выбери тип поездки (на одного / на двоих / с детьми).\n"
+    return (head + "Шаг 2 — нажми страну или «🌍 Все направления».\n"
+            "Отели 3–5*, вылет из Москвы. Цены на одного/с детьми — оценка, точную скажу в личке.")
 
 
 async def ask_digest(update, context):
     """Показывает меню выбора подборки."""
     ct_stop(context)
-    txt = ("🔥 Что собрать?\n\nВыбери тип поездки или страну — пришлю подборку "
-           "с ценами, постом для Инсты/ТГ и сценарием рилса.\n"
-           "Отели 3–5*, вылет из Москвы. Цены на одного/с детьми — оценка, точную скажу.")
+    kind = "all"
+    context.user_data["dg_kind"] = kind
+    txt = digest_menu_text(kind)
     if update.callback_query:
         try:
-            await update.callback_query.edit_message_text(txt, reply_markup=digest_kb())
+            await update.callback_query.edit_message_text(txt, reply_markup=digest_kb(kind))
         except Exception:
-            await context.bot.send_message(update.effective_chat.id, txt, reply_markup=digest_kb())
+            await context.bot.send_message(update.effective_chat.id, txt, reply_markup=digest_kb(kind))
     else:
-        await update.message.reply_text(txt, reply_markup=digest_kb())
+        await update.message.reply_text(txt, reply_markup=digest_kb(kind))
 
 
 def _photo_caption(o, limit=900):
@@ -1288,7 +1371,38 @@ def _photo_caption(o, limit=900):
     return cap[:limit]
 
 
-async def send_digest(context_or_update, context=None, kind="all", country="all"):
+def _split_parts(text):
+    pats = [
+        ("tg", r"(?im)^[^\w\n]*\s*(?:✈️\s*)?TELEGRAM\b[^\n]*$"),
+        ("ig", r"(?im)^[^\w\n]*\s*(?:📱\s*)?INSTAGRAM\b[^\n]*$"),
+        ("reels", r"(?im)^[^\w\n]*\s*(?:🎬\s*)?(?:REELS|РИЛС|РЕЛС)\b[^\n]*$"),
+    ]
+    pos = []
+    for key, pat in pats:
+        m = re.search(pat, text)
+        if m:
+            pos.append((m.start(), m.end(), key))
+    if not pos:
+        return {"digest": text.strip(), "tg": "", "ig": "", "reels": ""}
+    pos.sort()
+    parts = {"digest": text[:pos[0][0]].strip()}
+    for i, (a, b, key) in enumerate(pos):
+        stop = pos[i + 1][0] if i + 1 < len(pos) else len(text)
+        parts[key] = text[b:stop].strip()
+    return parts
+
+
+def _parts_kb(did):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✈️ Пост в Telegram", callback_data=f"dgp|tg|{did}"),
+         InlineKeyboardButton("📸 Пост в Instagram", callback_data=f"dgp|ig|{did}")],
+        [InlineKeyboardButton("🎬 Сценарий Reels", callback_data=f"dgp|reels|{did}"),
+         InlineKeyboardButton("🖼 Карусель для Инсты", callback_data=f"dgp|carousel|{did}")],
+        [InlineKeyboardButton("📄 Всё текстом", callback_data=f"dgp|all|{did}")],
+    ])
+
+
+async def send_digest(context_or_update, context=None, kind="all", country="all", topic=""):
     upd = context_or_update if isinstance(context_or_update, Update) else None
     ctx = context if context is not None else context_or_update
     chat = upd.effective_chat.id if upd else int(get_setting("chat_id") or 0)
@@ -1307,27 +1421,169 @@ async def send_digest(context_or_update, context=None, kind="all", country="all"
         await ctx.bot.send_chat_action(chat, ChatAction.TYPING)
     except Exception:
         pass
-    text, info, photos = await make_digest(kind=kind, country=country)
+    text, info, photos, meta = await make_digest(kind=kind, country=country, topic=topic)
+    parts = _split_parts(text)
     con = db()
-    con.execute("INSERT INTO digests(created,text) VALUES(?,?)",
-                (datetime.now().isoformat(timespec="seconds"), text))
+    cur = con.execute(
+        "INSERT INTO digests(created,text,parts,meta) VALUES(?,?,?,?)",
+        (datetime.now().isoformat(timespec="seconds"), parts.get("digest", text),
+         json.dumps(parts, ensure_ascii=False), json.dumps(meta, ensure_ascii=False)))
+    did = cur.lastrowid
     con.commit()
     con.close()
-    for part in _split_for_tg(text):
+    digest_text = parts.get("digest") or text
+    for part in _split_for_tg(digest_text):
         try:
             await ctx.bot.send_message(chat, part)
         except Exception as e:
             log.warning("digest send failed: %s", e)
     if photos:
+        media = [InputMediaPhoto(media=o["photo"], caption=_photo_caption(o)) for o in photos]
         try:
-            media = [InputMediaPhoto(media=o["photo"], caption=_photo_caption(o)) for o in photos]
             await ctx.bot.send_media_group(chat, media)
         except Exception as e:
             log.warning("digest photos failed: %s", e)
+            for o in photos[:2]:
+                try:
+                    await ctx.bot.send_photo(chat, o["photo"], caption=_photo_caption(o))
+                except Exception as e2:
+                    log.warning("digest photo failed: %s", e2)
     try:
-        await ctx.bot.send_message(chat, f"📡 Источники: {info}\nВыбрать другую подборку — «🔥 Подборка дня».")
+        await ctx.bot.send_message(
+            chat,
+            "Готово! Выбери, что сделать:\n"
+            "✈️ Пост в Telegram · 📸 Пост в Instagram · 🎬 Сценарий Reels · 🖼 Карусель\n\n"
+            f"📡 Источники: {info}",
+            reply_markup=_parts_kb(did) if did and (parts.get("tg") or parts.get("ig") or parts.get("reels") or meta) else None)
+    except Exception as e:
+        log.warning("digest tail failed: %s", e)
+
+
+async def digest_select(update: Update, context):
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    parts = (q.data or "").split("|")
+    kind = parts[1] if len(parts) > 1 else "all"
+    context.user_data["dg_kind"] = kind
+    await q.answer("Тип: " + offers.KIND_TITLES.get(kind, "любой") + ". Теперь выбери страну 👇")
+    try:
+        await q.edit_message_text(digest_menu_text(kind), reply_markup=digest_kb(kind))
+    except Exception as e:
+        log.warning("digest select edit failed: %s", e)
+
+
+async def digest_part_cb(update: Update, context):
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    await q.answer()
+    parts = (q.data or "").split("|")
+    if len(parts) != 3:
+        return
+    _, what, did = parts
+    chat = update.effective_chat.id
+    con = db()
+    row = con.execute("SELECT text, parts, meta FROM digests WHERE id=?", (did,)).fetchone()
+    con.close()
+    if not row:
+        await context.bot.send_message(chat, "Подборка не найдена — собери заново через «🔥 Подборка дня».")
+        return
+    saved = {}
+    meta = {}
+    try:
+        saved = json.loads(row["parts"] or "{}") if "parts" in row.keys() else {}
+    except Exception:
+        saved = {}
+    try:
+        meta = json.loads(row["meta"] or "{}") if "meta" in row.keys() else {}
+    except Exception:
+        meta = {}
+
+    if what == "carousel":
+        await _send_carousel(context, chat, meta, did)
+        return
+    if what == "all":
+        blocks = [saved.get(k) for k in ("tg", "ig", "reels")]
+        blocks = [b for b in blocks if b]
+        txt = "\n\n".join(blocks) or (row["text"] or "")
+        for chunk in _split_for_tg(txt):
+            await context.bot.send_message(chat, chunk)
+        return
+    txt = saved.get(what) or ""
+    if not txt:
+        await context.bot.send_message(chat, "Этого блока нет в подборке — нажми «🔥 Подборка дня» и собери заново.")
+        return
+    for chunk in _split_for_tg(txt):
+        await context.bot.send_message(chat, chunk)
+
+
+async def _send_carousel(context, chat, meta, did):
+    groups = meta.get("groups") or []
+    if not groups:
+        await context.bot.send_message(chat, "Не для чего делать карусель — в подборке нет туров.")
+        return
+    kind = meta.get("kind") or "all"
+    country = meta.get("country") or "all"
+    topic = meta.get("topic") or ""
+    if topic and TOPICS.get(topic):
+        title = TOPICS[topic]
+    elif country not in ("all", "top10") and groups:
+        title = groups[0]["country"] + ": куда поехать выгодно"
+    else:
+        title = "Куда поехать выгодно?"
+    sub = "вылет из Москвы · " + (offers.KIND_TITLES.get(kind) or "цены на двоих")
+    try:
+        await context.bot.send_chat_action(chat, ChatAction.UPLOAD_PHOTO)
     except Exception:
         pass
+    out_dir = f"/tmp/car_{did}_{int(time.time())}"
+    try:
+        paths = await asyncio.to_thread(carousel.render_carousel, title, sub, groups, out_dir)
+    except Exception as e:
+        log.warning("carousel render failed: %s", e)
+        paths = []
+    if not paths:
+        await context.bot.send_message(chat, "😔 Не получилось нарисовать карусель.")
+        return
+    files = []
+    media = []
+    for i, p in enumerate(paths):
+        fh = open(p, "rb")
+        files.append(fh)
+        cap = "🖼 Карусель: сохрани фото и выложи в Instagram" if i == 0 else ""
+        media.append(InputMediaPhoto(media=fh, caption=cap))
+    try:
+        await context.bot.send_media_group(chat, media)
+    except Exception as e:
+        log.warning("carousel send failed: %s", e)
+        await context.bot.send_message(chat, f"😔 Не смогла отправить карусель: {e}")
+    finally:
+        for fh in files:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        try:
+            import shutil
+            shutil.rmtree(out_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+async def digest_topic(update: Update, context):
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    await q.answer("Собираю тематическую подборку…")
+    parts = (q.data or "").split("|")
+    kind = parts[1] if len(parts) > 1 else "all"
+    topic = parts[2] if len(parts) > 2 else "ny"
+    country = "all" if topic == "week" else "top10"
+    await send_digest(update, context, kind=kind, country=country, topic=topic)
 
 
 async def digest_daily(context: ContextTypes.DEFAULT_TYPE):
@@ -1439,6 +1695,9 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"^(?:💾\s*)?Сохранить$"), ct_save))
     app.add_handler(MessageHandler(filters.Regex(DIGEST_RE), digest_button))
     app.add_handler(CallbackQueryHandler(digest_cb, pattern=r"^dg\|"))
+    app.add_handler(CallbackQueryHandler(digest_select, pattern=r"^dgs\|"))
+    app.add_handler(CallbackQueryHandler(digest_part_cb, pattern=r"^dgp\|"))
+    app.add_handler(CallbackQueryHandler(digest_topic, pattern=r"^dgt\|"))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:🎨\s*)?Новая\s+тема$"), ct_prompt))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:📋\s*)?Сохранённые$"), content_list))
     app.add_handler(MessageHandler(filters.Regex(CANCEL_RE), cancel_plain))
