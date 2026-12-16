@@ -1,7 +1,6 @@
 ``pytho
 import os, re, json, sqlite3, logging, asyncio, urllib.request, urllib.error
 from datetime import datetime, date, time as dtime, timedelta, timezone
-
 from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.constants import ChatAction
 from telegram.ext import (Application, CommandHandler, ConversationHandler,
@@ -17,15 +16,11 @@ ADMIN_USER = (os.environ.get("ADMIN_USER") or "alina8961").lower()
 HAS_VOLUME = os.path.isdir("/data")
 DB = "/data/bot.db" if HAS_VOLUME else "bot.db"
 
----------- ИИ ----------
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_KEY = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
-
-#если в Railway задать OPENROUTER_MODEL — берётся он; иначе openrouter/free + автоподбор бесплатных
 OPENROUTER_MODEL = (os.environ.get("OPENROUTER_MODEL") or "").strip()
 FREE_MODELS_CACHE = []
 
-рефка Авиасейлс
 AVIASALES_MARKER = (os.environ.get("AVIASALES_MARKER") or "804291").strip()
 AVIASALES_REF = (os.environ.get("AVIASALES_REF") or "").strip()
 
@@ -42,16 +37,14 @@ CITY_CODES = {
 "маврикий": "MRU", "занзибар": "ZNZ",
 }
 
-сюда можно вписать 2–3 своих поста (между тройными кавычками), чтобы бот подражал тону
-STYLE_EXAMPLES = """
-"""
+STYLE_EXAMPLES = ""
 
 SYSTEM_PROMPT = """Ты пишешь посты для Алины — турагента, которая ведёт Instagram и Telegram-канал про путешествия. Она подбирает туры, отели и билеты, любит живую речь и терпеть не может канцелярит.
 
 Голос:
 
 разговорно, по-дружески, как своим подписчикам;
-первая строка — цепляющий крючок: боль, вопрос или неожиданный факт (например: «Пять ночей в Турции дешевле, чем неделя в Сочи — и это не шутка»);
+первая строка — цепляющий крючок: боль, вопрос или неожиданный факт;
 короткие абзацы по 1–3 предложения, без воды;
 эмодзи по делу, 3–6 на пост, не в каждой строке;
 никаких «уважаемые клиенты», «наша компания предлагает», «в рамках акции»;
@@ -71,6 +64,7 @@ SYSTEM_PROMPT = """Ты пишешь посты для Алины — тураг
 🎬 REELS
 <идея ролика: 3–4 кадра и что написать на экране>
 """
+
 if AVIASALES_MARKER:
 SYSTEM_PROMPT += (
 "\n\nСсылки на билеты. Партнёрский marker Алины: " + AVIASALES_MARKER + ".\n"
@@ -114,12 +108,14 @@ except Exception as e:
 log.warning("models list failed: %s", e)
 pref = ("deepseek", "qwen", "llama-3.3-70b", "llama-4", "gpt-oss",
 "gemini", "glm", "mistral", "nemotron")
+
 def rank(i):
 s = (i or "").lower()
 for n, k in enumerate(pref):
 if k in s:
 return n
 return 99
+
 ids = [i for i in ids if i]
 ids.sort(key=rank)
 FREE_MODELS_CACHE = ids
@@ -181,7 +177,6 @@ async def ai(messages, temperature=0.85):
 return await asyncio.to_thread(_openrouter, messages, temperature)
 
 def fix_links(text):
-"""если ИИ забыл marker в ссылке aviasales — дописываем"""
 def repl(m):
 url = m.group(0)
 if "marker=" in url:
@@ -217,7 +212,6 @@ C_HOTEL, C_TRANS, C_PAID, C_DUE, C_CONTACT, C_NOTE) = range(20, 34)
 (R_WHAT, R_DATE, R_TIME, R_CLIENT, R_NOTE) = range(40, 45)
 (S_Q,) = (50,)
 
-ловим кнопки по словам, без эмодзи — тогда смена эмодзи ничего не ломает
 NAV_RE = r"(Меню|Отели|Клиенты|Напоминалки|Контент)"
 m_text = filters.TEXT & ~filters.COMMAND & ~filters.Regex(r"Отмена")
 
@@ -377,7 +371,6 @@ await ct_prompt(update, context)
 else:
 await start(update, context)
 
----------- ОТЕЛИ ----------
 def hotel_card(r):
 parts = [f"🏨 <b>{r['resort'] or '—'} — {r['name'] or '—'}</b>"]
 if r["stars"]:
@@ -464,7 +457,6 @@ h["resort"], h["name"],
 reply_markup=HOTEL_KB, parse_mode="HTML")
 return ConversationHandler.END
 
----------- ПОИСК ----------
 async def s_start(update, context):
 ct_stop(context)
 await ask(update, "Что ищем? Можно несколько слов: «Ката тихий» или «Кемер бассейн»")
@@ -494,7 +486,6 @@ f"🔍 <b>Нашлось: {len(rows)}</b>\n\n" + text,
 reply_markup=HOTEL_KB, parse_mode="HTML")
 return ConversationHandler.END
 
----------- КЛИЕНТЫ ----------
 def client_card(r):
 parts = [f"👥 <b>{r['name'] or '—'}</b>"]
 d = days_to(r["dep"])
@@ -643,7 +634,6 @@ await update.message.reply_text(
 reply_markup=CLIENT_KB, parse_mode="HTML")
 return ConversationHandler.END
 
----------- НАПОМИНАЛКИ ----------
 async def reminders_list(update: Update, context=None):
 con = db()
 rows = con.execute(
@@ -724,7 +714,6 @@ f"Записала ⏰\n{fmt_date(r['rdate'])} {r['rtime']} — {r['what']}",
 reply_markup=REM_KB)
 return ConversationHandler.END
 
----------- КОНТЕНТ ----------
 async def ct_prompt(update, context):
 context.user_data.setdefault("ct", {})["wait"] = True
 await ask(update,
@@ -819,7 +808,6 @@ body = (r["text"] or "")[:3400]
 kb = CONTENT_KB if i == len(rows) - 1 else None
 await update.message.reply_text(head + body, reply_markup=kb)
 
----------- РАССЫЛКИ ----------
 async def daily_check(context: ContextTypes.DEFAULT_TYPE):
 chat = int(get_setting("chat_id") or 0)
 if not chat:
@@ -865,12 +853,14 @@ log.warning("dep3 send failed: %s", e)
 con.commit()
 con.close()
 
+async def on_error(update, context):
+log.error("Ошибка: %s", context.error)
+
 def main():
 init_db()
 log.info("База: %s", DB)
 if not HAS_VOLUME:
-log.warning("Папка /data не найдена — база во временном файле, "
-"при пересборке может стереться")
+log.warning("Папка /data не найдена — база во временном файле")
 if not OPENROUTER_KEY:
 log.warning("OPENROUTER_API_KEY не задан — раздел «Контент» не будет работать")
 app = Application.builder().token(TOKEN).build()
@@ -900,16 +890,16 @@ entry_points=[MessageHandler(filters.Regex(r"Добавить\s+клиента")
 states={
 C_NAME: [nav_handler(), MessageHandler(m_text, c_name)],
 C_DEP: [nav_handler(), MessageHandler(m_text, c_dep)],
-C_DEPT:
+C_DEPT: [nav_handler(), MessageHandler(m_text, c_dept)],
 C_ARR: [nav_handler(), MessageHandler(m_text, c_arr)],
-            C_ARRT: [nav_handler(), MessageHandler(m_text, c_arrt)],
-            C_CHIN: [nav_handler(), MessageHandler(m_text, c_chin)],
-            C_CHINT: [nav_handler(), MessageHandler(m_text, c_chint)],
-            C_CHOUT: [nav_handler(), MessageHandler(m_text, c_chout)],
-            C_HOTEL: [nav_handler(), MessageHandler(m_text, c_hotel)],
-            C_TRANS: [nav_handler(), MessageHandler(m_text, c_trans)],
-            C_PAID: [nav_handler(), MessageHandler(m_text, c_paid)],
-            C_DUE: [nav_handler(), MessageHandler(m_text, c_due)],
+C_ARRT: [nav_handler(), MessageHandler(m_text, c_arrt)],
+C_CHIN: [nav_handler(), MessageHandler(m_text, c_chin)],
+C_CHINT: [nav_handler(), MessageHandler(m_text, c_chint)],
+C_CHOUT: [nav_handler(), MessageHandler(m_text, c_chout)],
+C_HOTEL: [nav_handler(), MessageHandler(m_text, c_hotel)],
+C_TRANS: [nav_handler(), MessageHandler(m_text, c_trans)],
+C_PAID: [nav_handler(), MessageHandler(m_text, c_paid)],
+ C_DUE: [nav_handler(), MessageHandler(m_text, c_due)],
             C_CONTACT: [nav_handler(), MessageHandler(m_text, c_contact)],
             C_NOTE: [nav_handler(), MessageHandler(m_text, c_note)],
         },
@@ -950,15 +940,10 @@ C_ARR: [nav_handler(), MessageHandler(m_text, c_arr)],
         app.job_queue.run_daily(daily_check, time=dtime(7, 0, tzinfo=timezone.utc))
         log.info("Напоминания: ежедневно 07:00 UTC")
     else:
-        log.warning("JobQueue не установлен — напоминания не работают "
-                    "(нужен пакет python-telegram-bot[job-queue])")
+        log.warning("JobQueue не установлен — напоминания не работают")
 
     log.info("Бот запущен")
     app.run_polling(drop_pending_updates=True)
-
-
-async def on_error(update, context):
-    log.error("Ошибка: %s", context.error)
 
 
 if __name__ == "__main__":
