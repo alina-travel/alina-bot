@@ -348,6 +348,16 @@ def _img_stats(data):
         night = dark / n
         if night > 0.45:
             score *= max(0.30, 1.0 - 1.4 * night)
+        # карта/схема/скриншот/инфографика: почти белый фон + много мелких штрихов и подписей
+        mv = sum(vv for _hh, _ss, vv in px) / (255.0 * n)
+        ed = 0
+        for y in range(95):
+            for x in range(95):
+                v0 = px[y * 96 + x][2]
+                if abs(v0 - px[y * 96 + x + 1][2]) > 45 or abs(v0 - px[(y + 1) * 96 + x][2]) > 45:
+                    ed += 1
+        if mv > 0.87 and ed / 9025.0 > 0.04:
+            return w, h, 0.0
         # крупный план фасада/интерьера: почти нет воды, зелени и неба
         if (water + green) / n < 0.06:
             score *= 0.55
@@ -373,7 +383,7 @@ PHOTO_TTL = 14 * 86400
 EMPTY_TTL = 6 * 3600
 GOOD_PHOTO = 0.7
 YANDEX_Q = "https://yandex.ru/images/search?isize=large&text="
-CACHE_VER = "q3:"  # поднимаем версию, когда меняется логика отбора
+CACHE_VER = "q4:"  # поднимаем версию, когда меняется логика отбора
 
 # откуда кадр: туроператорские/отельные CDN — хорошо, соцсети и мусорные сайты — плохо
 GOOD_HOSTS = ("tez-tour", "sletat.ru", "level.travel", "tripcdn", "agoda", "tripadvisor",
@@ -385,10 +395,19 @@ BAD_HOSTS = ("ytimg", "youtube", "pinterest", "vk.com", "ok.ru", "facebook", "in
              "wikimedia", "stihi", "yapokupayu", "aliexpress", "livejournal")
 
 
+# карты, схемы, скриншоты и инфографика — не фото отеля, даже если красивые
+BAD_URL_RE = re.compile(
+    r"(?:^|[/_.-])(?:karta|karty|map|maps|sxema|shem|schema|screenshot|snimok|ekrana|infograf\w*|plan)(?:[/_.-]|$)",
+    re.I)
+
+
 def _url_trust(url):
     """Поправка к оценке кадра по источнику: + за отельные CDN, - за соцсети/мусор, None — бан."""
-    host = urllib.parse.urlparse(url).netloc.lower()
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.netloc.lower()
     if any(b in host for b in BAD_HOSTS):
+        return None
+    if BAD_URL_RE.search(parsed.path or ""):
         return None
     if any(g in host for g in GOOD_HOSTS):
         return 0.16
