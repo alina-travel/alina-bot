@@ -44,7 +44,10 @@ def fetch_photo(url, timeout=12):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return Image.open(io.BytesIO(r.read())).convert("RGB")
+            img = Image.open(io.BytesIO(r.read())).convert("RGB")
+        if "level.travel" in url:  # логотип в левом нижнем углу — подрезаем
+            img = img.crop((0, 0, img.width, int(img.height * 0.9)))
+        return img
     except Exception:
         return None
 

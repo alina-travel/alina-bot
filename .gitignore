@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+photo_cache.json
+photo_cache.json.tmp
+uploads/
+demo_*.jpg
+.env

@@ -1,7 +1,10 @@
 """Сбор туров из открытых источников и их анализ."""
 import json
 import logging
+import os
 import re
+import time
+import urllib.parse
 import urllib.request
 import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -308,18 +311,208 @@ def fetch_bytes(url, timeout=10):
         return r.read()
 
 
-def _score_img(data):
-    """Оценка красоты фото: вода/небо/зелень/светлые тона (0..1)."""
+def _img_stats(data):
+    """Размер + оценка красоты кадра: вода/зелень/песок/небо/сочность, минус серые стены и интерьер."""
     try:
-        im = Image.open(io.BytesIO(data)).convert("RGB").resize((64, 64))
-        px = list(im.getdata())
+        im = Image.open(io.BytesIO(data)).convert("RGB")
+        w, h = im.size
+        if w < 500 or h < 300:
+            return w, h, 0.0
+        small = im.resize((96, 96)).convert("HSV")
+        px = list(small.getdata())
         n = len(px) or 1
-        blue = sum(1 for r, g, b in px if b > 90 and b > r * 1.12)
-        green = sum(1 for r, g, b in px if g > 90 and g > r * 1.08 and g > b * 0.95)
-        bright = sum(1 for r, g, b in px if r + g + b > 430)
-        return round((blue * 1.2 + green * 0.8 + bright * 0.3) / n, 3)
+        water = green = sand = sky = bright = vivid = urban = dark = 0
+        for hh, ss, vv in px:
+            hue, sat, val = hh / 255.0, ss / 255.0, vv / 255.0
+            if 0.45 <= hue <= 0.72 and sat > 0.22 and val > 0.25:
+                water += 1
+            if 0.18 <= hue < 0.45 and sat > 0.18 and val > 0.18:
+                green += 1
+            if 0.05 <= hue < 0.16 and 0.10 < sat < 0.42 and val > 0.62:
+                sand += 1
+            if 0.50 <= hue <= 0.68 and sat <= 0.35 and val > 0.62:
+                sky += 1
+            if val > 0.55:
+                bright += 1
+            if sat > 0.30 and val > 0.35:
+                vivid += 1
+            # серые стены/бетон/мебель: низкая насыщенность, средняя яркость
+            if sat < 0.14 and 0.25 < val < 0.86:
+                urban += 1
+            if val < 0.22:
+                dark += 1
+        score = (1.50 * water + 1.15 * green + 0.75 * sand + 0.35 * sky
+                 + 0.35 * vivid + 0.20 * bright - 1.15 * urban - 0.90 * dark) / n
+        score = max(0.0, min(1.0, score))
+        # крупный план фасада/интерьера: почти нет воды, зелени и неба
+        if (water + green) / n < 0.06:
+            score *= 0.55
+        # бонус за разрешение, штраф за маленький кадр
+        res = 0.55 + 0.45 * min(1.0, w / 1280.0)
+        if w < 700:
+            res *= 0.45
+        return w, h, round(score * res, 3)
     except Exception:
-        return 0.0
+        return 0, 0, 0.0
+
+
+def _score_img(data):
+    return _img_stats(data)[2]
+
+
+# --- поиск красивых кадров (Яндекс.Картинки) ---------------------------------
+
+HAS_VOLUME = os.path.isdir("/data")
+PHOTO_CACHE = "/data/photo_cache.json" if HAS_VOLUME else "photo_cache.json"
+_photo_cache = None
+PHOTO_TTL = 14 * 86400
+EMPTY_TTL = 6 * 3600
+GOOD_PHOTO = 0.7
+YANDEX_Q = "https://yandex.ru/images/search?isize=large&text="
+CACHE_VER = "q2:"  # поднимаем версию, когда меняется логика отбора
+
+# откуда кадр: туроператорские/отельные CDN — хорошо, соцсети и мусорные сайты — плохо
+GOOD_HOSTS = ("tez-tour", "sletat.ru", "level.travel", "tripcdn", "agoda", "tripadvisor",
+              "onlinetours", "tourvisor", "hotel", "tophotels", "booking.com", "ostrovok",
+              "intourist", "pegast", "coral", "tui", "otpusk", "sanatory", "pac.ru",
+              "b2b.hotelbook", "tourister", "1001tur", "sunnivillage", "otdohni")
+BAD_HOSTS = ("ytimg", "youtube", "pinterest", "vk.com", "ok.ru", "facebook", "instagram",
+             "tiktok", "dzen", "zen.yandex", "avito", "wildberries", "ozon", "wikipedia",
+             "wikimedia", "stihi", "yapokupayu", "aliexpress", "livejournal")
+
+
+def _url_trust(url):
+    """Поправка к оценке кадра по источнику: + за отельные CDN, - за соцсети/мусор, None — бан."""
+    host = urllib.parse.urlparse(url).netloc.lower()
+    if any(b in host for b in BAD_HOSTS):
+        return None
+    if any(g in host for g in GOOD_HOSTS):
+        return 0.16
+    return 0.0
+
+
+def _cache_load():
+    global _photo_cache
+    if _photo_cache is None:
+        try:
+            with open(PHOTO_CACHE, encoding="utf-8") as f:
+                _photo_cache = json.load(f)
+        except Exception:
+            _photo_cache = {}
+    return _photo_cache
+
+
+def _cache_save():
+    try:
+        tmp = PHOTO_CACHE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_photo_cache or {}, f, ensure_ascii=False)
+        os.replace(tmp, PHOTO_CACHE)
+    except Exception as e:
+        log.debug("photo cache save: %s", e)
+
+
+def _yandex_images(query, limit=24):
+    """Ссылки на крупные картинки из выдачи Яндекса по запросу."""
+    try:
+        h = unescape(fetch(YANDEX_Q + urllib.parse.quote(query), timeout=12))
+    except Exception as e:
+        log.debug("yandex images %s: %s", query, e)
+        return []
+    out, seen = [], set()
+    for u in re.findall(r'"origUrl":"(https?://[^"]+)"', h):
+        u = u.replace("\\/", "/")
+        if u in seen or not re.search(r"\.(?:jpe?g|png|webp)(?:\?|$)|/(?:ori|orig)(?:\?|$)", u, re.I):
+            continue
+        seen.add(u)
+        out.append(u)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _landscape_ok(w, h):
+    return w >= 900 and h >= 450 and 1.15 <= (w / max(1, h)) <= 2.3
+
+
+def _pick_best_photo(urls, want=1, min_score=0.55, floor=0.45):
+    """Скачивает кандидатов и возвращает лучшие по оценке красоты кадра.
+
+    Если ни один кадр не дотянул до min_score, берём лучший, но не ниже floor —
+    он всё равно лучше мелкого превью 400px.
+    """
+    if not urls:
+        return []
+
+    def probe(u):
+        trust = _url_trust(u)
+        if trust is None:
+            return (0.0, u, 0, 0)
+        try:
+            d = fetch_bytes(u, timeout=8)
+        except Exception:
+            return (0.0, u, 0, 0)
+        w, h, sc = _img_stats(d)
+        if not _landscape_ok(w, h):
+            return (0.0, u, w, h)
+        return (round(min(1.0, sc + trust), 3), u, w, h)
+
+    # сначала кадры с отельных CDN, потом всё остальное — экономит трафик и время
+    urls = sorted(urls, key=lambda u: -(_url_trust(u) or 0.0))[:10]
+    scored = []
+    with ThreadPoolExecutor(max_workers=min(10, len(urls))) as ex:
+        for r in ex.map(probe, urls):
+            if r[0] >= floor:
+                scored.append(r)
+    scored.sort(key=lambda x: -x[0])
+    good = [r for r in scored if r[0] >= min_score]
+    pick = good if good else scored[:1]
+    return [(u, sc) for sc, u, _w, _h in pick[:want]]
+
+
+def _search_photo(query, min_score=0.55, fresh=False):
+    """Лучшее фото по запросу (с кэшем на диске). Возвращает (url, оценка)."""
+    cache = _cache_load()
+    key = CACHE_VER + query.lower()
+    hit = cache.get(key)
+    if hit and not fresh:
+        ttl = PHOTO_TTL if hit.get("url") else EMPTY_TTL
+        if time.time() - (hit.get("ts") or 0) < ttl:
+            return hit.get("url") or "", hit.get("score") or 0.0
+    urls = _yandex_images(query)[:18]
+    if not urls:  # Яндекс изредка отдаёт пустую выдачу — пробуем ещё раз
+        time.sleep(1.5)
+        urls = _yandex_images(query)[:18]
+    best = _pick_best_photo(urls, want=1, min_score=min_score)
+    url, sc = best[0] if best else ("", 0.0)
+    cache[key] = {"url": url, "score": sc, "ts": time.time()}
+    _cache_save()
+    return url, sc
+
+
+def beach_photo(resort, country=""):
+    """Красивый пляжный кадр курорта/страны (для обложки карусели и видео)."""
+    place = " ".join(x for x in (resort or "", country or "") if x).strip()
+    if not place:
+        return "", 0.0
+    url, sc = _search_photo("пляж " + place, min_score=0.62)
+    if not url and resort:
+        url, sc = _search_photo("пляж " + (country or resort), min_score=0.62)
+    return url, sc
+
+
+def hotel_photo(o):
+    """Красивое фото отеля (пляж/бассейн/вид), а не серый фасад."""
+    name = (o.get("hotel") or "").strip()
+    if not name:
+        return "", 0.0
+    place = " ".join(x for x in (o.get("resort") or "", o.get("country") or "") if x)
+    base = (name + " " + place).strip()
+    # сначала ищем именно пляж/бассейн отеля — так в кадр реже попадают интерьеры и фасады
+    url, sc = _search_photo(base + " пляж", min_score=0.7)
+    if not url:
+        url, sc = _search_photo(base, min_score=0.7)
+    return url, sc
 
 
 def _sletat_photos(url):
@@ -329,17 +522,24 @@ def _sletat_photos(url):
     if not m:
         return "", "", 0.0
     hid = m.group(1)
-    best = (0.0, f"https://hotels.sletat.ru/i/im/{hid}_0_1280_720_1.jpg",
-            f"https://hotels.sletat.ru/i/f/{hid}_0.jpg")
-    for idx in range(0, 5):
+    best = (0.0, "", "")
+    for idx in range(0, 10):
         im_url = f"https://hotels.sletat.ru/i/im/{hid}_{idx}_1280_720_1.jpg"
         try:
             d = fetch_bytes(im_url, timeout=8)
         except Exception:
             continue
-        sc = _score_img(d)
-        if sc > best[0]:
+        w, h, sc = _img_stats(d)
+        if sc > best[0] and w >= 900:
             best = (sc, im_url, f"https://hotels.sletat.ru/i/f/{hid}_{idx}.jpg")
+    if not best[1]:
+        try:
+            d = fetch_bytes(p, timeout=8)
+            w, h, sc = _img_stats(d)
+            if w >= 500:
+                best = (sc, p, p)
+        except Exception:
+            pass
     return best[1], best[2], best[0]
 
 
@@ -351,12 +551,50 @@ def _one_photo(o):
     return (p, p, 0.0) if p else ("", "", 0.0)
 
 
+def _photo_score_url(url):
+    """Оценка уже прикреплённого фото (например, превью Tourvisor 400px)."""
+    try:
+        d = fetch_bytes(url, timeout=8)
+        return _img_stats(d)[2]
+    except Exception:
+        return 0.0
+
+
 def enrich_photos(items, limit=4):
-    """Добирает лучшее фото отеля: Слетать.ру — выбирает кадр по воде/зелени, HD для видео."""
+    """Подбирает красивое фото каждому туру: пляж/бассейн, а не серый фасад.
+
+    1) оценивает уже прикреплённые превью;
+    2) для слабых/отсутствующих кадров ищет фото отеля через Яндекс.Картинки;
+    3) если не нашлось — добирает кадр со страницы отеля (как раньше).
+    """
+    low = []
     for o in items:
         if o.get("photo") and not o.get("photo_hd"):
             o["photo_hd"] = o["photo"]
-            o.setdefault("photo_score", 0.2 if "tourvisor" in o["photo"] else 0.0)
+        if o.get("photo") and not o.get("photo_score"):
+            low.append(o)
+    if low:
+        with ThreadPoolExecutor(max_workers=min(6, len(low))) as ex:
+            futs = {ex.submit(_photo_score_url, o["photo"]): o for o in low}
+            for fut in as_completed(futs):
+                try:
+                    futs[fut]["photo_score"] = fut.result()
+                except Exception:
+                    futs[fut]["photo_score"] = 0.0
+
+    weak = [o for o in items[:limit] if not (o.get("photo_score") or 0) >= GOOD_PHOTO]
+    if weak:
+        with ThreadPoolExecutor(max_workers=min(6, len(weak))) as ex:
+            futs = {ex.submit(hotel_photo, o): o for o in weak}
+            for fut in as_completed(futs):
+                try:
+                    u, sc = fut.result()
+                except Exception:
+                    u, sc = "", 0.0
+                o = futs[fut]
+                if u and sc > (o.get("photo_score") or 0):
+                    o["photo"], o["photo_hd"], o["photo_score"] = u, u, sc
+
     need = [o for o in items[:limit] if not o.get("photo") and o.get("url")]
     if not need:
         return items
@@ -371,6 +609,7 @@ def enrich_photos(items, limit=4):
             if p:
                 o["photo"], o["photo_hd"], o["photo_score"] = p, hd or p, sc
     return items
+
 
 SOURCES = [
     ("Tourvisor", lambda cfg: tourvisor_hot()),
@@ -432,6 +671,11 @@ def analyse(offers):
                             key=lambda x: x["price"])[:3]
     result["couple"] = sorted([o for o in offers if o["adults"] == 2 and not o["kids"]],
                               key=lambda x: x["per_person"] or 10 ** 9)[:3]
+    # её направления — первыми, остальные (Турция, Египет) — следом
+    bd = result["by_direction"]
+    ordered = {c: bd[c] for c in PRIORITY_COUNTRIES if c in bd}
+    ordered.update({c: v for c, v in bd.items() if c not in ordered})
+    result["by_direction"] = ordered
     return result
 
 
@@ -458,6 +702,10 @@ def short_line(o):
 COUNTRIES = ["Турция", "Египет", "ОАЭ", "Вьетнам", "Таиланд", "Шри-Ланка",
              "Индия", "Китай", "Мальдивы", "Сейшелы", "Маврикий"]
 COUNTRY_ALIASES = {"Гоа": "Индия", "Эмираты": "ОАЭ", "Хайнань": "Китай"}
+
+# Направления, которые Алина просила показывать в первую очередь
+PRIORITY_COUNTRIES = ["Вьетнам", "Таиланд", "Шри-Ланка", "Индия", "Китай",
+                      "ОАЭ", "Мальдивы", "Сейшелы", "Маврикий"]
 
 KIND_TITLES = {
     "all": "все варианты",

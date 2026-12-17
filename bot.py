@@ -1097,8 +1097,9 @@ def _manual_digest(a, items, kind="all", country="all", total=0, topic=""):
         by_dir = {}
         for o in items:
             by_dir.setdefault(o.get("country") or "Другое", []).append(o)
-        dirs = sorted(by_dir.items(),
-                      key=lambda kv: min((x.get("per_night_person") or 10 ** 9) for x in kv[1]))[:5]
+        dirs = sorted(by_dir.items(), key=lambda kv: (
+            0 if kv[0] in offers.PRIORITY_COUNTRIES else 1,
+            min((x.get("per_night_person") or 10 ** 9) for x in kv[1])))[:5]
         for d, lst in dirs:
             lines.append(f"\n🌍 {d}:")
             lines.append(_fmt_o(_pick_top(a, lst, kind, 1)[0], 1, kind))
@@ -1174,7 +1175,9 @@ async def make_digest(kind="all", country="all", topic=""):
                 f"Источники: {sources_info}", sources_info, [], {})
 
     pool, seen = [], set()
-    candidates = (a["cheapest_per_person"] + a["best_discount"] +
+    prio = sorted([o for o in items if (o.get("country") or "") in offers.PRIORITY_COUNTRIES],
+                  key=lambda x: x["per_night_person"] or 10 ** 9)
+    candidates = (prio[:10] + a["cheapest_per_person"] + a["best_discount"] +
                   [x for lst in a["by_direction"].values() for x in lst] +
                   a["family"] + a["solo"] + a["couple"] +
                   sorted(items, key=lambda x: x["per_night_person"] or 10 ** 9)[:12])
@@ -1214,13 +1217,20 @@ async def make_digest(kind="all", country="all", topic=""):
         text = _manual_digest(a, items, kind, country, len(offers_list), topic)
         text += f"\n\n(ИИ недоступен: {e} — подборка собрана шаблоном)"
 
+    group_items = []
+    if country and country not in ("all", "top10"):
+        group_items = sorted(items, key=lambda x: x.get("per_night_person") or 10 ** 9)[:3]
+    else:
+        for arr in list((a.get("by_direction") or {}).values())[:4]:
+            group_items.extend(arr[:3])
     top = []
-    for o in candidates:
-        if o not in top:
+    # сначала отели, которые попадут в карусель/видео, потом остальные кандидаты
+    for o in group_items + candidates:
+        if not any(o is x for x in top):
             top.append(o)
-        if len(top) >= 10:
+        if len(top) >= 18:
             break
-    await asyncio.to_thread(offers.enrich_photos, top, 10)
+    await asyncio.to_thread(offers.enrich_photos, top, len(top))
     photos = sorted([o for o in top if o.get("photo")],
                     key=lambda o: -(o.get("photo_score") or 0))[:4]
     meta = _carousel_meta(a, items, kind, country, topic)
@@ -1256,7 +1266,9 @@ def _carousel_meta(a, items, kind, country, topic=""):
                 "resort": o.get("resort") or "", "price": e["total"],
                 "price_note": e["label"], "nights": o.get("nights") or 0,
                 "meal": o.get("meal") or "", "date_from": o.get("date_from") or "",
-                "photo": o.get("photo") or "", "url": o.get("url") or ""}
+                "photo": o.get("photo") or "", "photo_hd": o.get("photo_hd") or o.get("photo") or "",
+                "photo_score": o.get("photo_score") or 0,
+                "url": o.get("url") or ""}
 
     groups = []
     if country and country not in ("all", "top10"):
@@ -1315,57 +1327,86 @@ COUNTRY_BTNS = ["Турция", "Египет", "ОАЭ", "Вьетнам", "Т�
                 "Гоа", "Китай", "Мальдивы", "Сейшелы", "Маврикий"]
 
 
-def digest_kb(kind="all"):
-    def mark(key, text):
-        return ("✅ " if kind == key else "") + text
+def _dg_sel(context):
+    sel = context.user_data.get("dg_sel")
+    if not isinstance(sel, dict):
+        sel = {"kind": "all", "country": "all", "topic": ""}
+        context.user_data["dg_sel"] = sel
+    sel.setdefault("kind", "all")
+    sel.setdefault("country", "all")
+    sel.setdefault("topic", "")
+    return sel
+
+
+def digest_kb(sel=None):
+    sel = sel or {"kind": "all", "country": "all", "topic": ""}
+    kind, country, topic = sel.get("kind") or "all", sel.get("country") or "all", sel.get("topic") or ""
+
+    def mark(key, val, text):
+        return ("✅ " if val == key else "") + text
 
     rows = [
-        [InlineKeyboardButton(mark("solo", "👤 На одного"), callback_data="dgs|solo|type"),
-         InlineKeyboardButton(mark("couple", "👫 На двоих"), callback_data="dgs|couple|type")],
-        [InlineKeyboardButton(mark("family", "👨‍👩‍👧 С детьми"), callback_data="dgs|family|type"),
-         InlineKeyboardButton(mark("momkid", "👩‍👧 Мама + ребёнок до 12"), callback_data="dgs|momkid|type")],
+        [InlineKeyboardButton(mark("solo", kind, "👤 На одного"), callback_data="dgs|solo"),
+         InlineKeyboardButton(mark("couple", kind, "👫 На двоих"), callback_data="dgs|couple")],
+        [InlineKeyboardButton(mark("family", kind, "👨‍👩‍👧 С детьми"), callback_data="dgs|family"),
+         InlineKeyboardButton(mark("momkid", kind, "👩‍👧 Мама + ребёнок до 12"), callback_data="dgs|momkid")],
     ]
+    if kind != "all":
+        rows.append([InlineKeyboardButton("Сбросить тип", callback_data="dgs|all")])
     row = []
     for c in COUNTRY_BTNS:
-        row.append(InlineKeyboardButton(c, callback_data=f"dg|{kind}|{c}"))
+        row.append(InlineKeyboardButton(mark(c, country, c), callback_data=f"dgc|{c}"))
         if len(row) == 3:
             rows.append(row)
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton("🌍 Все направления", callback_data=f"dg|{kind}|all"),
-                 InlineKeyboardButton("🗺 10 стран", callback_data=f"dg|{kind}|top10")])
-    rows.append([InlineKeyboardButton("🎄 Новый год", callback_data=f"dgt|{kind}|ny"),
-                 InlineKeyboardButton("🎁 Рождество", callback_data=f"dgt|{kind}|xmas")])
-    rows.append([InlineKeyboardButton("🌷 Майские", callback_data=f"dgt|{kind}|may"),
-                 InlineKeyboardButton("🗓 Неделя", callback_data=f"dgt|{kind}|week")])
+    rows.append([InlineKeyboardButton(mark("all", country, "🌍 Все направления"), callback_data="dgc|all"),
+                 InlineKeyboardButton(mark("top10", country, "🗺 10 стран"), callback_data="dgc|top10")])
+    rows.append([InlineKeyboardButton(mark("ny", topic, "🎄 Новый год"), callback_data="dgt|ny"),
+                 InlineKeyboardButton(mark("xmas", topic, "🎁 Рождество"), callback_data="dgt|xmas")])
+    rows.append([InlineKeyboardButton(mark("may", topic, "🌷 Майские"), callback_data="dgt|may"),
+                 InlineKeyboardButton(mark("week", topic, "🗓 Неделя"), callback_data="dgt|week")])
+    if topic:
+        rows.append([InlineKeyboardButton("Сбросить тему", callback_data="dgt|none")])
+    rows.append([InlineKeyboardButton("🚀 Показать подборку", callback_data="dggo")])
     return InlineKeyboardMarkup(rows)
 
 
-def digest_menu_text(kind="all"):
-    k = offers.KIND_TITLES.get(kind or "all", "")
+def digest_menu_text(sel=None):
+    sel = sel or {"kind": "all", "country": "all", "topic": ""}
+    kind = sel.get("kind") or "all"
+    country = sel.get("country") or "all"
+    topic = sel.get("topic") or ""
+    picks = []
+    if kind != "all":
+        picks.append("тип — " + offers.KIND_TITLES.get(kind, kind))
+    if country not in ("all", None):
+        picks.append("направление — " + ("10 стран" if country == "top10" else country))
+    if topic and TOPICS.get(topic):
+        picks.append("тема — " + TOPICS[topic])
     head = "🔥 Подборка туров\n\n"
-    if k:
-        head += f"Тип поездки: {k}. Теперь выбери страну 👇\n"
-    else:
-        head += "Шаг 1 — выбери тип поездки (на одного / на двоих / с детьми).\n"
-    return (head + "Шаг 2 — нажми страну или «🌍 Все направления».\n"
-            "Отели 3–5*, вылет из Москвы. Цены на одного/с детьми — оценка, точную скажу в личке.")
+    if picks:
+        head += "Выбрано: " + " · ".join(picks) + ".\n"
+    head += ("Нажимай кнопки — тип и страну можно выбрать вместе. "
+             "Когда всё выбрала, жми «🚀 Показать подборку».\n\n"
+             "Отели 3–5*, вылет из Москвы. Цены на одного и с детьми — оценка, точную скажу в личке.")
+    return head
 
 
 async def ask_digest(update, context):
-    """Показывает меню выбора подборки."""
+    """Показывает меню выбора подборки (мультивыбор: тип + страна/тема)."""
     ct_stop(context)
-    kind = "all"
-    context.user_data["dg_kind"] = kind
-    txt = digest_menu_text(kind)
+    context.user_data["dg_sel"] = {"kind": "all", "country": "all", "topic": ""}
+    sel = context.user_data["dg_sel"]
+    txt = digest_menu_text(sel)
     if update.callback_query:
         try:
-            await update.callback_query.edit_message_text(txt, reply_markup=digest_kb(kind))
+            await update.callback_query.edit_message_text(txt, reply_markup=digest_kb(sel))
         except Exception:
-            await context.bot.send_message(update.effective_chat.id, txt, reply_markup=digest_kb(kind))
+            await context.bot.send_message(update.effective_chat.id, txt, reply_markup=digest_kb(sel))
     else:
-        await update.message.reply_text(txt, reply_markup=digest_kb(kind))
+        await update.message.reply_text(txt, reply_markup=digest_kb(sel))
 
 
 def _photo_caption(o, limit=900):
@@ -1480,18 +1521,38 @@ async def send_digest(context_or_update, context=None, kind="all", country="all"
 
 
 async def digest_select(update: Update, context):
+    """Клик по типу поездки: отмечает/снимает, меню остаётся, поиск не запускается."""
     q = update.callback_query
     if not is_admin(update):
         await q.answer("Это личный бот. Доступа нет.", show_alert=True)
         return
     parts = (q.data or "").split("|")
-    kind = parts[1] if len(parts) > 1 else "all"
-    context.user_data["dg_kind"] = kind
-    await q.answer("Тип: " + offers.KIND_TITLES.get(kind, "любой") + ". Теперь выбери страну 👇")
+    val = parts[1] if len(parts) > 1 else "all"
+    sel = _dg_sel(context)
+    sel["kind"] = "all" if val in ("all", "") else val
+    title = offers.KIND_TITLES.get(sel["kind"], "любой") if sel["kind"] != "all" else "любой"
+    await q.answer("Тип: " + title)
     try:
-        await q.edit_message_text(digest_menu_text(kind), reply_markup=digest_kb(kind))
+        await q.edit_message_text(digest_menu_text(sel), reply_markup=digest_kb(sel))
     except Exception as e:
         log.warning("digest select edit failed: %s", e)
+
+
+async def digest_country(update: Update, context):
+    """Клик по стране/направлению: отмечает выбранное, поиск не запускается."""
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    parts = (q.data or "").split("|")
+    val = parts[1] if len(parts) > 1 else "all"
+    sel = _dg_sel(context)
+    sel["country"] = val or "all"
+    await q.answer("Направление: " + ("10 стран" if val == "top10" else ("все" if val in ("all", "") else val)))
+    try:
+        await q.edit_message_text(digest_menu_text(sel), reply_markup=digest_kb(sel))
+    except Exception as e:
+        log.warning("digest country edit failed: %s", e)
 
 
 async def digest_part_cb(update: Update, context):
@@ -1594,6 +1655,22 @@ async def _send_video(context, chat, meta, did, palette=None):
             pass
 
 
+def _cover_photo(meta):
+    """Пляжный кадр для обложки карусели: «пляж <страна>» через Яндекс.Картинки."""
+    for g in meta.get("groups") or []:
+        c = (g.get("country") or "").strip()
+        if not c:
+            continue
+        try:
+            u, sc = offers.beach_photo(c, "")
+        except Exception as e:
+            log.debug("cover photo %s: %s", c, e)
+            continue
+        if u and sc >= 0.6:
+            return u
+    return ""
+
+
 async def _send_carousel(context, chat, meta, did, palette=None):
     groups = meta.get("groups") or []
     if not groups:
@@ -1607,7 +1684,11 @@ async def _send_carousel(context, chat, meta, did, palette=None):
     out_dir = f"/tmp/car_{did}_{int(time.time())}"
     try:
         pal = palette or meta.get("palette") or "yellow"
-        paths = await asyncio.to_thread(carousel.render_carousel, title, sub, groups, out_dir, palette=pal)
+        cover = meta.get("cover") or ""
+        if not cover:
+            cover = await asyncio.to_thread(_cover_photo, meta)
+        paths = await asyncio.to_thread(carousel.render_carousel, title, sub, groups, out_dir,
+                                        palette=pal, cover=cover)
     except Exception as e:
         log.warning("carousel render failed: %s", e)
         paths = []
@@ -1640,16 +1721,39 @@ async def _send_carousel(context, chat, meta, did, palette=None):
 
 
 async def digest_topic(update: Update, context):
+    """Клик по теме подборки: отмечает/снимает тему, поиск не запускается."""
     q = update.callback_query
     if not is_admin(update):
         await q.answer("Это личный бот. Доступа нет.", show_alert=True)
         return
-    await q.answer("Собираю тематическую подборку…")
     parts = (q.data or "").split("|")
-    kind = parts[1] if len(parts) > 1 else "all"
-    topic = parts[2] if len(parts) > 2 else "ny"
-    country = "all" if topic == "week" else "top10"
-    await send_digest(update, context, kind=kind, country=country, topic=topic)
+    val = parts[1] if len(parts) > 1 else ""
+    sel = _dg_sel(context)
+    if val in ("none", "all", ""):
+        sel["topic"] = ""
+        await q.answer("Тема снята")
+    else:
+        sel["topic"] = "" if sel.get("topic") == val else val
+        await q.answer("Тема: " + TOPICS.get(sel["topic"], "—"))
+    try:
+        await q.edit_message_text(digest_menu_text(sel), reply_markup=digest_kb(sel))
+    except Exception as e:
+        log.warning("digest topic edit failed: %s", e)
+
+
+async def digest_go(update: Update, context):
+    """Кнопка «Показать подборку»: запускает поиск с накопленным выбором."""
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    sel = _dg_sel(context)
+    country = sel.get("country") or "all"
+    topic = sel.get("topic") or ""
+    if topic and topic != "week" and country == "all":
+        country = "top10"
+    await send_digest(update, context, kind=sel.get("kind") or "all",
+                      country=country, topic=topic)
 
 
 async def digest_daily(context: ContextTypes.DEFAULT_TYPE):
@@ -1762,6 +1866,8 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(DIGEST_RE), digest_button))
     app.add_handler(CallbackQueryHandler(digest_cb, pattern=r"^dg\|"))
     app.add_handler(CallbackQueryHandler(digest_select, pattern=r"^dgs\|"))
+    app.add_handler(CallbackQueryHandler(digest_country, pattern=r"^dgc\|"))
+    app.add_handler(CallbackQueryHandler(digest_go, pattern=r"^dggo$"))
     app.add_handler(CallbackQueryHandler(digest_part_cb, pattern=r"^dgp\|"))
     app.add_handler(CallbackQueryHandler(digest_topic, pattern=r"^dgt\|"))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:🎨\s*)?Новая\s+тема$"), ct_prompt))
