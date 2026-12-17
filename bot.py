@@ -1,5 +1,6 @@
 
 import os, re, json, sqlite3, logging, asyncio, time, urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FTimeout
 from datetime import datetime, date, time as dtime, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
@@ -114,68 +115,73 @@ def ai_model_list():
             models.append(m)
     return models
 
+AI_TIMEOUT = 55  # максимум ждём ИИ, потом отдаём подборку шаблоном
+
+
+def _ai_one(model, messages, temperature, timeout):
+    """Один запрос к модели. Возвращает текст или бросает исключение."""
+    payload = json.dumps({
+        "model": model, "messages": messages,
+        "temperature": temperature, "max_tokens": 1500,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        OPENROUTER_URL, data=payload,
+        headers={
+            "Authorization": "Bearer " + OPENROUTER_KEY,
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://t.me/Bazahotelsbot",
+            "X-Title": "Bazahotels bot",
+        })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", "ignore")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise RuntimeError("некорректный ответ сервиса")
+    if data.get("error"):
+        err = data["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise RuntimeError("ошибка модели: %s" % str(msg)[:120])
+    choices = data.get("choices") or []
+    msgobj = (choices[0].get("message") or {}) if choices else {}
+    content = msgobj.get("content")
+    if isinstance(content, list):
+        content = "".join(
+            (p.get("text", "") if isinstance(p, dict) else str(p)) for p in content)
+    text = (content or "").strip()
+    if not text:
+        raise RuntimeError("пустой ответ")
+    return text
+
+
 def _openrouter(messages, temperature=0.85):
+    """Спрашиваем несколько моделей одновременно — отвечает самая быстрая."""
     if not OPENROUTER_KEY:
         raise RuntimeError("в Railway не задан OPENROUTER_API_KEY")
-    last = "нет ответа"
-    for model in ai_model_list():
-        payload = json.dumps({
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": 1500,
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            OPENROUTER_URL, data=payload,
-            headers={
-                "Authorization": "Bearer " + OPENROUTER_KEY,
-                "Content-Type": "application/json",
-                "HTTP-Referer": "https://t.me/Bazahotelsbot",
-                "X-Title": "Bazahotels bot",
-            })
+    models = ai_model_list()[:4]
+    if not models:
+        raise RuntimeError("нет доступных моделей")
+    ex = ThreadPoolExecutor(max_workers=len(models))
+    try:
+        futs = {ex.submit(_ai_one, m, messages, temperature, AI_TIMEOUT): m for m in models}
+        last = "нет ответа"
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read().decode("utf-8", "ignore")
-            try:
-                data = json.loads(raw)
-            except ValueError:
-                log.warning("AI %s: не JSON: %s", model, raw[:200])
-                last = "некорректный ответ сервиса"
-                continue
-            if data.get("error"):
-                err = data["error"]
-                msg = err.get("message") if isinstance(err, dict) else str(err)
-                log.warning("AI %s error payload: %s", model, msg)
-                last = "ошибка модели: %s" % str(msg)[:120]
-                continue
-            choices = data.get("choices") or []
-            msgobj = (choices[0].get("message") or {}) if choices else {}
-            content = msgobj.get("content")
-            if isinstance(content, list):
-                content = "".join(
-                    (p.get("text", "") if isinstance(p, dict) else str(p)) for p in content)
-            text = (content or "").strip()
-            if text:
+            for fut in as_completed(futs, timeout=AI_TIMEOUT):
+                model = futs[fut]
+                try:
+                    text = fut.result()
+                except Exception as e:
+                    log.warning("AI %s: %s", model, e)
+                    last = str(e)
+                    continue
                 log.info("AI ok: %s", model)
                 return text
-            last = "пустой ответ"
-            log.warning("AI %s: пустой ответ (finish=%s, reasoning=%s, raw=%s)",
-                        model, choices[0].get("finish_reason") if choices else None,
-                        bool(msgobj.get("reasoning")), raw[:200])
-        except urllib.error.HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8", "ignore")[:200]
-            except Exception:
-                pass
-            log.warning("AI %s HTTP %s: %s", model, e.code, body)
-            last = "HTTP %s" % e.code
-            if e.code in (401, 402):
-                break
-        except Exception as e:
-            log.warning("AI %s error: %s", model, e)
-            last = str(e)
-    raise RuntimeError(last)
+        except FTimeout:
+            last = "ИИ не ответил за %d с" % AI_TIMEOUT
+        raise RuntimeError(last)
+    finally:
+        ex.shutdown(wait=False)
+
 
 async def ai(messages, temperature=0.85):
     return await asyncio.to_thread(_openrouter, messages, temperature)
@@ -1204,19 +1210,7 @@ async def make_digest(kind="all", country="all", topic=""):
     user_prompt = (f"Сегодня {today_local().strftime('%d.%m.%Y')}. {head}\n"
                    f"Собрано предложений: {len(items)} (из {len(offers_list)} по всем направлениям).\n"
                    f"Источники: {sources_info}\n\nТуры:\n" + "\n".join(data_lines))
-    voice = _voice_hint()
-    sys_prompt = DIGEST_PROMPT.replace("__MARKER__", AVIASALES_MARKER)
-    if voice:
-        sys_prompt += "\n\nГолос канала Алины:\n" + voice[:1200]
-    try:
-        text = await ai([{"role": "system", "content": sys_prompt},
-                         {"role": "user", "content": user_prompt}], temperature=0.7)
-        text = fix_links(text)
-    except Exception as e:
-        log.warning("digest ai error: %s", e)
-        text = _manual_digest(a, items, kind, country, len(offers_list), topic)
-        text += f"\n\n(ИИ недоступен: {e} — подборка собрана шаблоном)"
-
+    # отели, которые попадут в карусель/видео, и фото — параллельно с ИИ
     group_items = []
     if country and country not in ("all", "top10"):
         group_items = sorted(items, key=lambda x: x.get("per_night_person") or 10 ** 9)[:3]
@@ -1224,13 +1218,31 @@ async def make_digest(kind="all", country="all", topic=""):
         for arr in list((a.get("by_direction") or {}).values())[:4]:
             group_items.extend(arr[:3])
     top = []
-    # сначала отели, которые попадут в карусель/видео, потом остальные кандидаты
     for o in group_items + candidates:
         if not any(o is x for x in top):
             top.append(o)
         if len(top) >= 18:
             break
-    await asyncio.to_thread(offers.enrich_photos, top, len(top))
+    enrich_task = asyncio.create_task(asyncio.to_thread(offers.enrich_photos, top, len(top)))
+
+    voice = _voice_hint()
+    sys_prompt = DIGEST_PROMPT.replace("__MARKER__", AVIASALES_MARKER)
+    if voice:
+        sys_prompt += "\n\nГолос канала Алины:\n" + voice[:1200]
+    try:
+        text = await asyncio.wait_for(ai([{"role": "system", "content": sys_prompt},
+                                          {"role": "user", "content": user_prompt}],
+                                         temperature=0.7), timeout=AI_TIMEOUT + 5)
+        text = fix_links(text)
+    except Exception as e:
+        log.warning("digest ai error: %s", e)
+        text = _manual_digest(a, items, kind, country, len(offers_list), topic)
+        text += f"\n\n(ИИ недоступен: {e} — подборка собрана шаблоном)"
+
+    try:
+        await enrich_task
+    except Exception as e:
+        log.warning("enrich error: %s", e)
     photos = sorted([o for o in top if o.get("photo")],
                     key=lambda o: -(o.get("photo_score") or 0))[:4]
     meta = _carousel_meta(a, items, kind, country, topic)

@@ -378,7 +378,22 @@ def hotel_row(draw, base, h, x0, y0, x1, y1, accent):
     draw.text((bx + 18, by + 52), pnote, font=nf, fill=INK)
 
 
-def slide_hotels(group, part, parts, photo, out_path, accent):
+def price_words(groups):
+    """Подпись к цене по типу поездки: НА ДВОИХ / МАМА + РЕБЁНОК / 2 ВЗР + РЕБЁНОК / 1 ВЗРОСЛЫЙ."""
+    for g in groups or []:
+        for h in (g.get("hotels") or []):
+            pn = (h.get("price_note") or "").lower()
+            est = "≈ " if "оценка" in pn else ""
+            if "мама" in pn:
+                return est + "МАМА + РЕБЁНОК"
+            if "ребёнок" in pn or "ребенок" in pn:
+                return est + "2 ВЗР + РЕБЁНОК"
+            if "взрослый" in pn:
+                return est + "1 ВЗРОСЛЫЙ"
+    return "НА ДВОИХ"
+
+
+def slide_hotels(group, part, parts, photo, out_path, accent, words="НА ДВОИХ"):
     bg, d = soft_backdrop(photo, accent)
     country = (group.get("country") or "ТУР").upper()
     f, size, lines = fit_lines(d, country, W - 120, 1, 92, 48)
@@ -386,7 +401,7 @@ def slide_hotels(group, part, parts, photo, out_path, accent):
     hotels = group.get("hotels") or []
     if hotels:
         mn = min(h.get("price") or 0 for h in hotels)
-        d.text((62, 74 + int(size * 1.16)), f"ОТ {money(mn)} НА ДВОИХ", font=F(34, 800), fill=accent)
+        d.text((62, 74 + int(size * 1.16)), f"ОТ {money(mn)} {words}", font=F(34, 800), fill=accent)
     if parts > 1:
         tag = f"{part}/{parts}"
         tw = d.textlength(tag, font=F(26, 800)) + 34
@@ -440,10 +455,10 @@ def slide_included(photo, out_path, accent):
     return out_path
 
 
-def slide_prices(hotels, out_path, accent):
+def slide_prices(hotels, out_path, accent, words="НА ДВОИХ"):
     bg, d = soft_backdrop(hotels[0].get("photo") if hotels else "", accent, blur=18, dim=172)
     d.text((60, 96), "ЦЕНЫ", font=F(112, 800), fill=WHITE)
-    d.text((60, 214), "НА ДВОИХ · ВЫЛЕТ ИЗ МОСКВЫ", font=F(34, 800), fill=accent)
+    d.text((60, 214), f"{words} · ВЫЛЕТ ИЗ МОСКВЫ", font=F(34, 800), fill=accent)
     rows = [h for h in hotels if h.get("price")]
     rows = sorted(rows, key=lambda h: h["price"])[:5]
     if not rows:
@@ -570,17 +585,18 @@ def render_carousel(title, subtitle, groups, out_dir, palette="yellow", cta=None
     p = os.path.join(out_dir, "slide1.jpg")
     paths.append(slide_cover(title, subtitle, meta_lines, cover_photo, p, accent))
 
+    words = price_words(groups)
     hs = _hotel_slides(groups, accent)
     for (country, hotels, part, parts, gphoto) in hs:
         g = {"country": country, "hotels": hotels}
         p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
-        paths.append(slide_hotels(g, part, parts, gphoto or cover_photo, p, accent))
+        paths.append(slide_hotels(g, part, parts, gphoto or cover_photo, p, accent, words))
 
     p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
     paths.append(slide_included(cover_photo if best_hd else "", p, accent))
 
     p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
-    paths.append(slide_prices(all_hotels, p, accent))
+    paths.append(slide_prices(all_hotels, p, accent, words))
 
     bullets = [
         "Цены растут ближе к дате вылета",
