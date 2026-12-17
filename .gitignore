@@ -6,3 +6,11 @@ uploads/
 demo_*.jpg
 .env
 preview_carousel/
+
+# генерируется: python3 stickers.py
+stickers/
+stickers.zip
+stickers_preview.jpg
+stickers_demo.jpg
+# старая выгрузка для ручной заливки на GitHub
+upload_to_github/
