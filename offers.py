@@ -344,6 +344,10 @@ def _img_stats(data):
         score = (1.50 * water + 1.15 * green + 0.75 * sand + 0.35 * sky
                  + 0.35 * vivid + 0.20 * bright - 1.15 * urban - 0.90 * dark) / n
         score = max(0.0, min(1.0, score))
+        # ночной кадр: больше половины пикселей тёмные — почти не берём
+        night = dark / n
+        if night > 0.45:
+            score *= max(0.30, 1.0 - 1.4 * night)
         # крупный план фасада/интерьера: почти нет воды, зелени и неба
         if (water + green) / n < 0.06:
             score *= 0.55
@@ -369,7 +373,7 @@ PHOTO_TTL = 14 * 86400
 EMPTY_TTL = 6 * 3600
 GOOD_PHOTO = 0.7
 YANDEX_Q = "https://yandex.ru/images/search?isize=large&text="
-CACHE_VER = "q2:"  # поднимаем версию, когда меняется логика отбора
+CACHE_VER = "q3:"  # поднимаем версию, когда меняется логика отбора
 
 # откуда кадр: туроператорские/отельные CDN — хорошо, соцсети и мусорные сайты — плохо
 GOOD_HOSTS = ("tez-tour", "sletat.ru", "level.travel", "tripcdn", "agoda", "tripadvisor",

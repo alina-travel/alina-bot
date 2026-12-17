@@ -1326,10 +1326,23 @@ def _split_for_tg(text, size=3800):
         parts.append(cur)
     out = []
     for p in parts:
-        while len(p) > size:
-            out.append(p[:size])
-            p = p[size:]
-        out.append(p)
+        if len(p) <= size:
+            out.append(p)
+            continue
+        # режем по строкам, чтобы не разорвать ссылку посередине
+        buf = ""
+        for line in p.split("\n"):
+            if buf and len(buf) + len(line) + 1 > size:
+                out.append(buf)
+                buf = line
+            else:
+                buf = (buf + "\n" + line) if buf else line
+        if buf:
+            if len(buf) > size:
+                while len(buf) > size:
+                    out.append(buf[:size])
+                    buf = buf[size:]
+            out.append(buf)
     return out
 
 
@@ -1442,24 +1455,81 @@ def _photo_caption(o, limit=900):
     return cap[:limit]
 
 
+_PART_KW = {
+    "tg": r"(?:TELEGRAM|ТЕЛЕГРАМ|ТГ|TG)\b",
+    "ig": r"(?:INSTAGRAM|ИНСТАГРАМ|IG)\b",
+    "reels": r"(?:REELS?|РИЛС|РЕЛС|REEL)\b",
+}
+_PART_TITLES = {"tg": "TELEGRAM", "ig": "INSTAGRAM", "reels": "REELS"}
+
+
+def _part_header_re(key):
+    """Строка-заголовок блока: эмодзи + название (+ подпись в скобках или текст после «:»)."""
+    kw = _PART_KW[key]
+    return re.compile(r"(?im)^[^\w\n]{0,6}\s*(?:[^\w\s]\s*)?" + kw +
+                      r"[ \t]*(?:\*\*|__)?[ \t]*(?:(?:[:—–\-—(]|[.,!]).*)?$")
+
+
+def _header_tail(head, key):
+    """Если после названия блока в той же строке сразу пошёл текст поста — вернуть его."""
+    m = re.search(_PART_KW[key], head)
+    if not m:
+        return ""
+    rest = head[m.end():].strip().lstrip(":—–-—•.,!()[]").strip()
+    if len(rest) < 40:
+        return ""  # это подпись вроде «(пост для ленты)», а не пост
+    return rest
+
+
+def _part_fallback(what, digest_text):
+    """Запасной пост из тела подборки, если ИИ не выделил блок отдельно."""
+    core = (digest_text or "").strip()
+    if not core:
+        return ""
+    core = re.sub(r"(?m)^[^\w\n]*\s*(?:🔥\s*)?(?:ВЫГОДНО\s+СЕГОДНЯ|ГДЕ\s+ВЫГОДНЕЕ)[^\n]*$", "", core).strip()
+    core = re.sub(r"\n{3,}", "\n\n", core).strip()
+    if not core:
+        core = digest_text.strip()
+    if what == "tg":
+        return (core + "\n\n🧳 Включено: перелёт, отель, трансфер, страховка (багаж — по тарифу).\n"
+                       "Пиши в личку — подберу и забронирую 💌")[:3900]
+    if what == "ig":
+        return ("Хочешь на море по цене кофе с собой? ☕️\n\n" + core +
+                "\n\nМест мало — пиши «хочу» в личку, подберу под твои даты 💌\n\n"
+                "#море #отпуск #горящиеТуры #путешествия #туризм #отдых #путёвки #турнаморе "
+                "#кудапоехать #отпусксдетьми")[:3900]
+    if what == "reels":
+        return ("🎬 REELS (15–25 сек) — два простых варианта\n"
+                "А. Говорящая голова: «" + core.replace("\n", " ")[:400] +
+                "». Цены растут ближе к дате — пиши «хочу» в личку.\n"
+                "Б. Скринкаст: покажи эту карусель в телефоне, закадровый текст тот же. "
+                "Субтитры крупные, ничего снимать не нужно.")[:3900]
+    return ""
+
+
 def _split_parts(text):
-    pats = [
-        ("tg", r"(?im)^[^\w\n]*\s*(?:✈️\s*)?TELEGRAM\b[^\n]*$"),
-        ("ig", r"(?im)^[^\w\n]*\s*(?:📱\s*)?INSTAGRAM\b[^\n]*$"),
-        ("reels", r"(?im)^[^\w\n]*\s*(?:🎬\s*)?(?:REELS|РИЛС|РЕЛС)\b[^\n]*$"),
-    ]
+    """Делит ответ ИИ на подборку и посты. Устойчиво к вёрстке заголовков."""
+    text = text or ""
     pos = []
-    for key, pat in pats:
-        m = re.search(pat, text)
+    for key in ("tg", "ig", "reels"):
+        m = _part_header_re(key).search(text)
         if m:
-            pos.append((m.start(), m.end(), key))
+            pos.append((m.start(), m.end(), key, m.group(0)))
     if not pos:
-        return {"digest": text.strip(), "tg": "", "ig": "", "reels": ""}
+        parts = {"digest": text.strip(), "tg": "", "ig": "", "reels": ""}
+        for key in ("tg", "ig", "reels"):
+            parts[key] = _part_fallback(key, parts["digest"])
+        return parts
     pos.sort()
     parts = {"digest": text[:pos[0][0]].strip()}
-    for i, (a, b, key) in enumerate(pos):
+    for i, (a, b, key, head) in enumerate(pos):
         stop = pos[i + 1][0] if i + 1 < len(pos) else len(text)
-        parts[key] = text[b:stop].strip()
+        tail = _header_tail(head, key)
+        body = text[b:stop].strip()
+        parts[key] = (tail + "\n" + body).strip() if tail and body else (tail or body)
+    for key in ("tg", "ig", "reels"):
+        if not parts.get(key):
+            parts[key] = _part_fallback(key, parts["digest"])
     return parts
 
 
@@ -1610,6 +1680,8 @@ async def digest_part_cb(update: Update, context):
             await context.bot.send_message(chat, chunk)
         return
     txt = saved.get(what) or ""
+    if not txt:
+        txt = _part_fallback(what, saved.get("digest") or row["text"] or "")
     if not txt:
         await context.bot.send_message(chat, "Этого блока нет в подборке — нажми «🔥 Подборка дня» и собери заново.")
         return
