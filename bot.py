@@ -1420,6 +1420,7 @@ def _parts_kb(did):
         [InlineKeyboardButton("🎬 Сценарий Reels", callback_data=f"dgp|reels|{did}"),
          InlineKeyboardButton("🖼 Карусель жёлтая", callback_data=f"dgp|carousel_y|{did}")],
         [InlineKeyboardButton("🖼 Карусель розовая", callback_data=f"dgp|carousel_p|{did}")],
+        [InlineKeyboardButton("🎥 Видео из фото", callback_data=f"dgp|video|{did}")],
         [InlineKeyboardButton("📄 Всё текстом", callback_data=f"dgp|all|{did}")],
     ])
 
@@ -1524,6 +1525,9 @@ async def digest_part_cb(update: Update, context):
     except Exception:
         meta = {}
 
+    if what == "video":
+        await _send_video(context, chat, meta, did)
+        return
     if what in ("carousel", "carousel_y", "carousel_p"):
         pal = {"carousel_y": "yellow", "carousel_p": "pink"}.get(what) or meta.get("palette") or "yellow"
         await _send_carousel(context, chat, meta, did, palette=pal)
@@ -1543,11 +1547,8 @@ async def digest_part_cb(update: Update, context):
         await context.bot.send_message(chat, chunk)
 
 
-async def _send_carousel(context, chat, meta, did, palette=None):
+def _digest_title(meta):
     groups = meta.get("groups") or []
-    if not groups:
-        await context.bot.send_message(chat, "Не для чего делать карусель — в подборке нет туров.")
-        return
     kind = meta.get("kind") or "all"
     country = meta.get("country") or "all"
     topic = meta.get("topic") or ""
@@ -1558,6 +1559,50 @@ async def _send_carousel(context, chat, meta, did, palette=None):
     else:
         title = "Куда поехать выгодно?"
     sub = "вылет из Москвы · " + (offers.KIND_TITLES.get(kind) or "цены на двоих")
+    return title, sub
+
+
+async def _send_video(context, chat, meta, did, palette=None):
+    groups = meta.get("groups") or []
+    if not groups:
+        await context.bot.send_message(chat, "Не из чего собрать видео — в подборке нет туров.")
+        return
+    title, sub = _digest_title(meta)
+    pal = palette or meta.get("palette") or "yellow"
+    await context.bot.send_message(chat, "🎥 Собираю видео из фото отелей — займёт 1–3 минуты…")
+    try:
+        await context.bot.send_chat_action(chat, ChatAction.UPLOAD_VIDEO)
+    except Exception:
+        pass
+    import video as video_mod
+    out = f"/tmp/reel_{did}_{int(time.time())}.mp4"
+    try:
+        await asyncio.to_thread(video_mod.render_reel, groups, title, sub, out, palette=pal)
+    except Exception as e:
+        log.warning("reel render failed: %s", e)
+        await context.bot.send_message(chat, f"😔 Не получилось собрать видео: {e}")
+        return
+    try:
+        with open(out, "rb") as fh:
+            await context.bot.send_video(chat, video=fh,
+                                         caption="🎥 Видео готово! Музыку и озвучку удобно добавить в CapCut.",
+                                         supports_streaming=True)
+    except Exception as e:
+        log.warning("reel send failed: %s", e)
+        await context.bot.send_message(chat, "😔 Видео собралось, но не отправилось.")
+    finally:
+        try:
+            os.remove(out)
+        except Exception:
+            pass
+
+
+async def _send_carousel(context, chat, meta, did, palette=None):
+    groups = meta.get("groups") or []
+    if not groups:
+        await context.bot.send_message(chat, "Не для чего делать карусель — в подборке нет туров.")
+        return
+    title, sub = _digest_title(meta)
     try:
         await context.bot.send_chat_action(chat, ChatAction.UPLOAD_PHOTO)
     except Exception:
