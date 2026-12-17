@@ -945,3 +945,177 @@ def render_carousel(title, subtitle, groups, out_dir, palette="yellow", cta=None
     p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
     paths.append(slide_final(cover_photo, bullets, cta or "Пиши «хочу» в личку", p, accent, seed, 2))
     return paths
+
+
+# ── информационные карусели (Стамбул, новости туризма и т.п.) ─────────────────
+
+def _foot_strip(draw, accent, text):
+    """Нижняя плашка с произвольным текстом (для инфо-каруселей)."""
+    y = H - 98
+    draw.rounded_rectangle([46, y, W - 46, y + 62], radius=20, fill=accent)
+    size = 26
+    while draw.textlength(text, font=F(size, 800)) > W - 140 and size > 17:
+        size -= 1
+    f = F(size, 800)
+    draw.text(((W - draw.textlength(text, font=f)) / 2, y + 30 - size * 0.68), text, font=f, fill=INK)
+
+
+def slide_info_cover(title, subtitle, kicker, out_path, accent, seed=0, mood="sunset"):
+    bg, d = backdrop(mood, accent, seed, 1, blur=3,
+                     stops=[(0.0, 132), (0.28, 92), (0.6, 72), (1.0, 214)])
+    bg = ImageEnhance.Color(bg).enhance(1.05)
+    d = ImageDraw.Draw(bg)
+    y = 150
+    if kicker:
+        d.rounded_rectangle([60, y, 60 + max(120, int(d.textlength(kicker.upper(), font=F(30, 800))) + 44), y + 54],
+                            radius=18, fill=accent)
+        d.text((82, y + 12), kicker.upper(), font=F(30, 800), fill=INK)
+        y += 84
+    f, size, lines = fit_lines(d, title.upper(), W - 120, 3, 124, 58)
+    for ln in lines:
+        d.text((60, y), ln, font=f, fill=WHITE)
+        y += int(size * 1.04)
+    y += 14
+    scribble(bg, 56, y + 4, min(W - 300, 190 + size), accent, width=12, amp=3, phase=seed % 7)
+    y += 46
+    d = ImageDraw.Draw(bg)
+    sub = (subtitle or "").upper()
+    if sub:
+        ssize = 34
+        while ssize > 22 and d.textlength(sub, font=F(ssize, 700)) > W - 230:
+            ssize -= 2
+        y = pill_shadowed(bg, 60, y, sub, F(ssize, 700), bg=WHITE, fg=INK) + 26
+    hand(bg, (W - 420, H - 268), "сохрани, чтобы не потерять", 46, WHITE, angle=-4, alpha=232)
+    d = ImageDraw.Draw(bg)
+    _foot_strip(d, accent, "ЛИСТАЙ →")
+    bg.save(out_path, quality=94)
+    return out_path
+
+
+def slide_info(slide, out_path, accent, seed=0, idx=0, part=1, parts=1, mood="beach"):
+    """Слайд-список: заголовок + белая карточка с пунктами 1, 2, 3…"""
+    head = norm(slide.get("head") or "ГЛАВНОЕ").upper()
+    items = [norm(x) for x in (slide.get("items") or []) if str(x or "").strip()][:5]
+    note = norm(slide.get("note") or "")
+    bg, d = backdrop(mood, accent, seed, idx, blur=4, stops=SCRIM_CARDS)
+    f, size, lines = fit_lines(d, head, W - 320, 2, 86, 48)
+    y = 80
+    for ln in lines:
+        d.text((60, y), ln, font=f, fill=WHITE)
+        y += int(size * 1.08)
+    scribble(bg, 58, y + 2, min(W - 420, int(d.textlength(lines[-1], font=f)) + 20),
+             accent, width=9, amp=3, phase=seed % 5)
+    d = ImageDraw.Draw(bg)
+    if parts > 1:
+        tag = f"{part}/{parts}"
+        tw = d.textlength(tag, font=F(26, 800)) + 34
+        drop_shadow(bg, (W - 60 - tw, 88, W - 60, 140), 26, blur=10, dy=5, alpha=100)
+        d = ImageDraw.Draw(bg)
+        d.rounded_rectangle([W - 60 - tw, 88, W - 60, 140], radius=26, fill=accent)
+        d.text((W - 60 - tw + 17, 98), tag, font=F(26, 800), fill=INK)
+    top = y + 34
+    bottom_limit = H - 196 if note else H - 140
+    if not items:
+        bg.save(out_path, quality=94)
+        return out_path
+    # подбираем размер шрифта так, чтобы всё влезло в карточку
+    tsize = 36
+    while True:
+        tf = F(tsize, 600)
+        wrapped = [wrap(it, tf, W - 300, d) for it in items]
+        total = sum(len(w) * int(tsize * 1.32) + 26 for w in wrapped) + 30
+        if top + total <= bottom_limit or tsize <= 24:
+            break
+        tsize -= 2
+    card = (44, top, W - 44, min(bottom_limit, top + total + 24))
+    drop_shadow(bg, card, 34, blur=24, dy=14, alpha=130)
+    d = ImageDraw.Draw(bg)
+    d.rounded_rectangle(card, radius=34, fill=WHITE)
+    cy = top + 40
+    for i, lines_i in enumerate(wrapped):
+        r = 24
+        cx = 100
+        d.ellipse([cx - r, cy - r + 4, cx + r, cy + r + 4], fill=accent)
+        nf = F(30, 800)
+        nw = d.textlength(str(i + 1), font=nf)
+        d.text((cx - nw / 2, cy - 18), str(i + 1), font=nf, fill=INK)
+        ty = cy - 22
+        for ln in lines_i:
+            d.text((150, ty), ln, font=tf, fill=INK)
+            ty += int(tsize * 1.32)
+        cy += len(lines_i) * int(tsize * 1.32) + 26
+    if note:
+        note_pill(bg, (56, H - 190), note[:70], F(27, 600))
+    d = ImageDraw.Draw(bg)
+    _foot_strip(d, accent, "СОХРАНИ → ПОКАЖИ В ЛИЧКУ")
+    bg.save(out_path, quality=94)
+    return out_path
+
+
+def slide_info_cta(head, bullets, cta, out_path, accent, seed=0, idx=0, mood="sunset"):
+    bg, d = backdrop(mood, accent, seed, idx, blur=4, stops=SCRIM_SOFT)
+    d.rounded_rectangle([60, 96, 230, 112], radius=8, fill=accent)
+    f, size, lines = fit_lines(d, head.upper(), W - 120, 2, 96, 54)
+    y = 140
+    for ln in lines:
+        d.text((60, y), ln, font=f, fill=WHITE)
+        y += int(size * 1.06)
+    scribble(bg, 58, y + 4, 460, accent, width=9, amp=3, phase=seed % 8)
+    hand(bg, (W - 330, y - 40), "это важно", 48, WHITE, angle=-6, alpha=235)
+    d = ImageDraw.Draw(bg)
+    bullets = [b for b in bullets if b][:4]
+    top = y + 60
+    row_h = 116
+    bottom = min(H - 330, top + 44 + row_h * max(1, len(bullets)))
+    box = (50, top, W - 50, bottom)
+    drop_shadow(bg, box, 36, blur=26, dy=16, alpha=135)
+    d = ImageDraw.Draw(bg)
+    d.rounded_rectangle(box, radius=36, fill=WHITE)
+    cy = top + 44
+    for b in bullets:
+        d.ellipse([78, cy - 22, 122, cy + 22], fill=accent)
+        d.line([(88, cy + 1), (96, cy + 9), (109, cy - 8)], fill=INK, width=5, joint="curve")
+        ty = cy - 20
+        for ln in wrap(b, F(31, 700), W - 320, d)[:2]:
+            d.text((150, ty), ln, font=F(31, 700), fill=INK)
+            ty += 38
+        cy += row_h
+    cta = cta.upper()
+    f2 = F(38, 800)
+    tw = d.textlength(cta, font=f2)
+    while tw > W - 240 and f2.size > 24:
+        f2 = F(f2.size - 2, 800)
+        tw = d.textlength(cta, font=f2)
+    bw = min(W - 120, tw + 96)
+    bx0 = (W - bw) // 2
+    cy = H - 216
+    drop_shadow(bg, (bx0, cy, bx0 + bw, cy + 92), 46, blur=18, dy=10, alpha=130)
+    d = ImageDraw.Draw(bg)
+    d.rounded_rectangle([bx0, cy, bx0 + bw, cy + 92], radius=46, fill=accent)
+    d.text((bx0 + (bw - tw) / 2, cy + 24), cta, font=f2, fill=INK)
+    _foot_strip(d, accent, "СОХРАНИ → ПОКАЖИ В ЛИЧКУ")
+    bg.save(out_path, quality=94)
+    return out_path
+
+
+def render_info_carousel(title, subtitle, slides, out_dir, palette="yellow",
+                         kicker="", cta="Пиши в личку", cta_head=None,
+                         cta_bullets=None, moods=None):
+    """Инфо-карусель без отелей: обложка → слайды-списки → призыв."""
+    os.makedirs(out_dir, exist_ok=True)
+    accent = ACCENTS.get(palette, ACCENTS["yellow"])
+    seed = _crc(title, subtitle, "info")
+    paths = []
+    p = os.path.join(out_dir, "slide1.jpg")
+    paths.append(slide_info_cover(title, subtitle, kicker, p, accent, seed, mood="sunset"))
+    for i, s in enumerate(slides):
+        mood = (moods or ["beach", "pool"])[i % len(moods or ["beach", "pool"])]
+        p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
+        paths.append(slide_info(s, p, accent, seed, i + 1, i + 1, len(slides), mood=mood))
+    p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
+    paths.append(slide_info_cta(cta_head or "ЗАБИРАЙ В КОПИЛКУ",
+                                cta_bullets or ["Цены и даты — в личке",
+                                                "Подберу под твои даты бесплатно",
+                                                "Напиши «хочу» — пришлю варианты"],
+                                cta, p, accent, seed, 2))
+    return paths
