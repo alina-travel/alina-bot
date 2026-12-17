@@ -1115,7 +1115,7 @@ def render_info_carousel(title, subtitle, slides, out_dir, palette="yellow",
     p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
     paths.append(slide_info_cta(cta_head or "ЗАБИРАЙ В КОПИЛКУ",
                                 cta_bullets or ["Цены и даты — в личке",
-                                                "Подберу под твои даты бесплатно",
+                                                "Подберу под твои даты и бюджет",
                                                 "Напиши «хочу» — пришлю варианты"],
                                 cta, p, accent, seed, 2))
     return paths
