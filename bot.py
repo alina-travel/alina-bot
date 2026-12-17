@@ -1183,8 +1183,11 @@ async def _make_info_carousel(context, chat_id, topic, news=None, slides=4):
             data = ideas.parse_carousel(txt)
         except Exception as e:
             log.warning("carousel ai: %s", e)
-        if not data or len(data.get("slides") or []) < 2:
-            data = ideas.carousel_fallback(topic) or None
+            data = None
+        if not data or len(data.get("slides") or []) < 2 or ideas.carousel_is_generic(data):
+            fb = ideas.carousel_fallback(topic) or None
+            if fb:
+                data = fb
     if not data or not data.get("slides"):
         return False
     title = (data.get("title") or topic or "Карусель").strip()[:60]

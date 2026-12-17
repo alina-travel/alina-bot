@@ -189,14 +189,47 @@ def _crc(*parts):
     return zlib.crc32("|".join(str(p) for p in parts).encode("utf-8")) & 0xFFFFFFFF
 
 
-def pick_bg(kind, seed, idx):
-    """Фон по настроению слайда: beach / pool / sunset, иначе — любой из коллекции."""
-    pool = BG_MOODS.get(kind) or []
+_bg_pools = {}
+
+
+def _hd_pool(pool):
+    """Фоны по убыванию размера: крупные фото на 1080×1350 не мылятся."""
+    key = tuple(pool)
+    if key in _bg_pools:
+        return _bg_pools[key]
+    scored = []
+    for p in pool:
+        try:
+            with Image.open(p) as im:
+                w, h = im.size
+        except Exception:
+            continue
+        scored.append((min(w, h), p))
+    scored.sort(reverse=True)
+    top = [p for _, p in scored]
+    res = top[:max(4, (len(top) + 1) // 2)] or list(pool)
+    _bg_pools[key] = res
+    return res
+
+
+def choose_bg(kind, seed, idx, used=None):
+    """Фон по настроению слайда (beach / pool / sunset), по возможности не повторяя уже взятые."""
+    pool = _hd_pool(BG_MOODS.get(kind) or [])
     if not pool:
-        pool = BG_MOODS.get("beach") or BG_MOODS.get("sunset") or BG_ALL
+        pool = _hd_pool(BG_MOODS.get("beach") or BG_MOODS.get("sunset") or BG_ALL)
     if not pool:
         return ""
-    return pool[(seed * 7 + idx * 5 + 3) % len(pool)]
+    start = (seed * 7 + idx * 5 + 3) % len(pool)
+    for k in range(len(pool)):
+        p = pool[(start + k) % len(pool)]
+        if used is None or p not in used:
+            return p
+    return pool[start]
+
+
+def pick_bg(kind, seed, idx, avoid=None):
+    """Фон по настроению слайда: beach / pool / sunset, иначе — любой из коллекции."""
+    return choose_bg(kind, seed, idx, avoid)
 
 
 # затемнение под заголовок сверху и плашку снизу, середина остаётся «морем»
@@ -207,24 +240,27 @@ SCRIM_CARDS = [(0.0, 156), (0.16, 102), (0.30, 40), (0.66, 24), (0.86, 54), (1.0
 SCRIM_SOFT = [(0.0, 144), (0.20, 94), (0.42, 40), (0.72, 30), (0.90, 72), (1.0, 168)]
 
 
-def backdrop(kind, accent, seed=0, idx=0, blur=4, stops=None, tint=(10, 22, 40)):
-    """Фон слайда: море/пляж/отель из assets/bg — лёгкое размытие, мягкое затемнение, зерно."""
-    path = pick_bg(kind, seed, idx)
+def backdrop(kind, accent, seed=0, idx=0, blur=1.2, stops=None, tint=(10, 22, 40),
+             sharpen=150, bg_path=None):
+    """Фон слайда: фото из assets/bg — чёткое (лёгкое размытие + резкость), затемнение, зерно."""
+    path = bg_path if bg_path is not None else pick_bg(kind, seed, idx)
     img = load_bg(path)
     if img is not None:
         bg = cover(img, W, H)
         if blur:
             bg = bg.filter(ImageFilter.GaussianBlur(blur))
-        bg = ImageEnhance.Color(bg).enhance(1.10)
-        bg = ImageEnhance.Contrast(bg).enhance(1.04)
-        bg = ImageEnhance.Brightness(bg).enhance(1.06)
+        bg = ImageEnhance.Color(bg).enhance(1.12)
+        bg = ImageEnhance.Contrast(bg).enhance(1.07)
+        bg = ImageEnhance.Brightness(bg).enhance(1.10)
+        if sharpen:
+            bg = bg.filter(ImageFilter.UnsharpMask(radius=2.0, percent=sharpen, threshold=2))
         bg = scrim(bg, stops or SCRIM_TEXT, tint=tint)
-        bg = vignette(bg, 70)
-        bg = grain(bg, 4)
+        bg = vignette(bg, 62)
+        bg = grain(bg, 3)
     else:
         bg = gradient(W, H, (18, 38, 64), tuple(int(c * 0.45) for c in accent))
         bg = scrim(bg, stops or SCRIM_TEXT, tint=(8, 16, 30))
-        bg = grain(bg, 4)
+        bg = grain(bg, 3)
     return bg, ImageDraw.Draw(bg, "RGBA")
 
 
@@ -276,6 +312,18 @@ def hand(base, xy, text, size, fill=WHITE, angle=0.0, alpha=255):
         base.paste(canvas, (int(xy[0]) - pad_x, int(xy[1]) - pad_y), canvas)
     else:
         base.paste(canvas, (int(xy[0]) - pad, int(xy[1]) - pad), canvas)
+
+
+def hand_bbox(text, size):
+    f = HAND(size)
+    tmp = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    return tmp.textbbox((0, 0), text, font=f)
+
+
+def hand_right(base, right_x, y, text, size, fill=WHITE, angle=0.0, alpha=255):
+    """Рукописная подпись, прижатая к правому краю, — не улетает за границу слайда."""
+    bb = hand_bbox(text, size)
+    hand(base, (right_x - bb[2], y), text, size, fill, angle=angle, alpha=alpha)
 
 
 def rounded_photo(img, size, radius=28):
@@ -545,7 +593,7 @@ def slide_cover(title, subtitle, meta_lines, photo, out_path, accent, seed=0, th
         bg = vignette(bg, 110)
         bg = grain(bg, 5)
     else:
-        bg, _ = backdrop("sunset", accent, seed, 1, blur=3,
+        bg, _ = backdrop("sunset", accent, seed, 1, blur=1.4,
                          stops=[(0.0, 120), (0.28, 82), (0.6, 66), (1.0, 205)])
         bg = ImageEnhance.Color(bg).enhance(1.05)
     d = ImageDraw.Draw(bg)
@@ -578,7 +626,7 @@ def slide_cover(title, subtitle, meta_lines, photo, out_path, accent, seed=0, th
             polaroid(bg, load_image(t["photo"]), (px, py), pw, ph, caption=cap, angle=ang)
         hand(bg, (784, H - 340), "цены\nна дату", 50, WHITE, angle=-5, alpha=235)
     else:
-        hand(bg, (W - 430, H - 262), "цены на дату подборки", 46, WHITE, angle=-4, alpha=230)
+        hand_right(bg, W - 66, H - 262, "цены на дату подборки", 46, WHITE, angle=-4, alpha=230)
     d = ImageDraw.Draw(bg)
     footer_strip(d, accent)
     bg.save(out_path, quality=94)
@@ -655,7 +703,7 @@ def price_words(groups):
 
 
 def slide_hotels(group, part, parts, photo, out_path, accent, words="НА ДВОИХ", seed=0, idx=0):
-    bg, d = backdrop("pool", accent, seed, idx, blur=4, stops=SCRIM_CARDS)
+    bg, d = backdrop("pool", accent, seed, idx, blur=1.3, stops=SCRIM_CARDS)
     country = (group.get("country") or "ТУР").upper()
     f, size, lines = fit_lines(d, country, W - 320, 1, 92, 48)
     d.text((60, 74), lines[0], font=f, fill=WHITE)
@@ -675,8 +723,8 @@ def slide_hotels(group, part, parts, photo, out_path, accent, words="НА ДВО
         d = ImageDraw.Draw(bg)
         d.rounded_rectangle([W - 60 - tw, 88, W - 60, 140], radius=26, fill=accent)
         d.text((W - 60 - tw + 17, 98), tag, font=F(26, 800), fill=INK)
-    hand(bg, (W - 470, 152), "цены на двоих" if "ДВОИХ" in words else "цена на дату",
-         44, WHITE, angle=-4, alpha=235)
+    hand_right(bg, W - 70, 152, "цены на двоих" if "ДВОИХ" in words else "цена на дату",
+               44, WHITE, angle=-4, alpha=235)
     top = 250
     bottom_limit = H - 128
     n = len(hotels)
@@ -695,7 +743,7 @@ def slide_hotels(group, part, parts, photo, out_path, accent, words="НА ДВО
 
 def slide_included(photo, out_path, accent, seed=0, idx=0):
     bg, d = backdrop("beach", accent, seed, idx,
-                     blur=4, stops=SCRIM_SOFT)
+                     blur=1.3, stops=SCRIM_SOFT)
     d.text((60, 88), "ЧТО ВХОДИТ", font=F(84, 800), fill=WHITE)
     d.text((60, 188), "В СТОИМОСТЬ ТУРА", font=F(84, 800), fill=accent)
     scribble(bg, 58, 292, 520, WHITE, width=8, amp=3, phase=seed % 9, alpha=200)
@@ -734,12 +782,12 @@ def slide_included(photo, out_path, accent, seed=0, idx=0):
 
 
 def slide_prices(hotels, out_path, accent, words="НА ДВОИХ", seed=0, idx=0):
-    bg, d = backdrop("beach", accent, seed, idx, blur=4, stops=SCRIM_SOFT)
+    bg, d = backdrop("beach", accent, seed, idx, blur=1.3, stops=SCRIM_SOFT)
     d.text((60, 88), "ЦЕНЫ", font=F(112, 800), fill=WHITE)
     scribble(bg, 58, 214, 230, accent, width=11, amp=3, phase=seed % 6)
     d = ImageDraw.Draw(bg)
     d.text((60, 232), f"{words} · ВЫЛЕТ ИЗ МОСКВЫ", font=F(34, 800), fill=accent)
-    hand(bg, (W - 350, 150), "на сегодня", 54, WHITE, angle=-6, alpha=235)
+    hand_right(bg, W - 70, 150, "на сегодня", 54, WHITE, angle=-6, alpha=235)
     d = ImageDraw.Draw(bg)
     rows = [h for h in hotels if h.get("price")]
     rows = sorted(rows, key=lambda h: h["price"])[:5]
@@ -814,7 +862,7 @@ def slide_prices(hotels, out_path, accent, words="НА ДВОИХ", seed=0, idx=
 
 def slide_final(photo, bullets, cta, out_path, accent, seed=0, idx=0):
     bg, d = backdrop("sunset", accent, seed, idx,
-                     blur=4, stops=SCRIM_SOFT)
+                     blur=1.3, stops=SCRIM_SOFT)
     d.rounded_rectangle([60, 96, 230, 112], radius=8, fill=accent)
     d.text((60, 140), "ПОЧЕМУ", font=F(104, 800), fill=WHITE)
     d.text((60, 250), "БРОНИРОВАТЬ СЕЙЧАС", font=F(56, 800), fill=accent)
@@ -960,11 +1008,39 @@ def _foot_strip(draw, accent, text):
     draw.text(((W - draw.textlength(text, font=f)) / 2, y + 30 - size * 0.68), text, font=f, fill=INK)
 
 
-def slide_info_cover(title, subtitle, kicker, out_path, accent, seed=0, mood="sunset"):
-    bg, d = backdrop(mood, accent, seed, 1, blur=3,
-                     stops=[(0.0, 132), (0.28, 92), (0.6, 72), (1.0, 214)])
-    bg = ImageEnhance.Color(bg).enhance(1.05)
+def _note_callout(bg, note, accent, right=False, y=None):
+    """Плашка-подсказка: жёлтая/розовая полоса с советом-триггером, слева или справа."""
     d = ImageDraw.Draw(bg)
+    size = 31
+    text = note
+    while size > 23 and d.textlength(text, font=F(size, 700)) > W - 220:
+        size -= 2
+    f = F(size, 700)
+    while d.textlength(text, font=f) > W - 220 and len(text) > 12:
+        text = text[:-2].rstrip() + "…"
+    tw = d.textlength(text, font=f)
+    bb = f.getbbox("Й")
+    th = bb[3] - bb[1]
+    pw = tw + 76
+    x0 = (W - 60 - pw) if right else 60
+    y0 = H - 196 if y is None else y
+    box = (x0, y0, x0 + pw, y0 + th + 42)
+    drop_shadow(bg, box, 24, blur=12, dy=8, alpha=120)
+    d = ImageDraw.Draw(bg)
+    d.rounded_rectangle(box, radius=24, fill=accent)
+    # кружок со стрелкой влево-вправо — плашка читается как «подсказка»
+    cx, cy = x0 + 38, y0 + 21 + th / 2 + 2
+    d.ellipse([cx - 15, cy - 15, cx + 15, cy + 15], fill=INK)
+    d.line([(cx - 6, cy), (cx + 6, cy)], fill=accent, width=4)
+    d.line([(cx + 1, cy - 6), (cx + 7, cy)], fill=accent, width=4)
+    d.line([(cx + 1, cy + 6), (cx + 7, cy)], fill=accent, width=4)
+    d.text((x0 + 62, y0 + 19), text, font=f, fill=INK)
+
+
+def slide_info_cover(title, subtitle, kicker, out_path, accent, seed=0, mood="sunset",
+                     bg_path=None):
+    bg, d = backdrop(mood, accent, seed, 1, blur=1.4, bg_path=bg_path,
+                     stops=[(0.0, 126), (0.3, 88), (0.62, 70), (1.0, 206)])
     y = 150
     if kicker:
         d.rounded_rectangle([60, y, 60 + max(120, int(d.textlength(kicker.upper(), font=F(30, 800))) + 44), y + 54],
@@ -973,65 +1049,94 @@ def slide_info_cover(title, subtitle, kicker, out_path, accent, seed=0, mood="su
         y += 84
     f, size, lines = fit_lines(d, title.upper(), W - 120, 3, 124, 58)
     for ln in lines:
+        d.text((63, y + 4), ln, font=f, fill=(6, 12, 22, 140))
         d.text((60, y), ln, font=f, fill=WHITE)
         y += int(size * 1.04)
     y += 14
     scribble(bg, 56, y + 4, min(W - 300, 190 + size), accent, width=12, amp=3, phase=seed % 7)
-    y += 46
+    y += 50
     d = ImageDraw.Draw(bg)
     sub = (subtitle or "").upper()
     if sub:
-        ssize = 34
-        while ssize > 22 and d.textlength(sub, font=F(ssize, 700)) > W - 230:
+        ssize = 38
+        while ssize > 24:
+            sf = F(ssize, 700)
+            sub_lines = wrap(sub, sf, W - 240, d)
+            if len(sub_lines) <= 2 and all(d.textlength(l, font=sf) <= W - 240 for l in sub_lines):
+                break
             ssize -= 2
-        y = pill_shadowed(bg, 60, y, sub, F(ssize, 700), bg=WHITE, fg=INK) + 26
-    hand(bg, (W - 420, H - 268), "сохрани, чтобы не потерять", 46, WHITE, angle=-4, alpha=232)
+        sf = F(ssize, 700)
+        sub_lines = wrap(sub, sf, W - 240, d)[:2]
+        bw = max(d.textlength(l, font=sf) for l in sub_lines) + 60
+        bh = int(ssize * 1.34) * len(sub_lines) + 36
+        box = (60, y, 60 + bw, y + bh)
+        drop_shadow(bg, box, 26, blur=14, dy=8, alpha=115)
+        d = ImageDraw.Draw(bg)
+        d.rounded_rectangle(box, radius=26, fill=WHITE)
+        ty = y + 17
+        for l in sub_lines:
+            d.text((90, ty), l, font=sf, fill=INK)
+            ty += int(ssize * 1.34)
+        y += bh + 18
+    hand_right(bg, W - 76, H - 268, "сохрани, чтобы не потерять", 44, WHITE, angle=-3, alpha=236)
     d = ImageDraw.Draw(bg)
     _foot_strip(d, accent, "ЛИСТАЙ →")
-    bg.save(out_path, quality=94)
+    bg.save(out_path, quality=95)
     return out_path
 
 
-def slide_info(slide, out_path, accent, seed=0, idx=0, part=1, parts=1, mood="beach"):
-    """Слайд-список: заголовок + белая карточка с пунктами 1, 2, 3…"""
+def slide_info(slide, out_path, accent, seed=0, idx=0, part=1, parts=1, mood="beach",
+               bg_path=None):
+    """Слайд-список: заголовок + белая карточка с пунктами 1, 2, 3…
+    Сторона заголовка, счётчик и плашка-подсказка чередуются от слайда к слайду."""
     head = norm(slide.get("head") or "ГЛАВНОЕ").upper()
     items = [norm(x) for x in (slide.get("items") or []) if str(x or "").strip()][:5]
     note = norm(slide.get("note") or "")
-    bg, d = backdrop(mood, accent, seed, idx, blur=4, stops=SCRIM_CARDS)
-    f, size, lines = fit_lines(d, head, W - 320, 2, 86, 48)
-    y = 80
+    right = (idx % 2 == 0)
+    bg, d = backdrop(mood, accent, seed, idx, blur=1.2, stops=SCRIM_CARDS, bg_path=bg_path)
+    f, size, lines = fit_lines(d, head, W - 340, 2, 86, 48)
+    y = 84
     for ln in lines:
-        d.text((60, y), ln, font=f, fill=WHITE)
+        tw = d.textlength(ln, font=f)
+        x = (W - 60 - tw) if right else 60
+        d.text((x + 3, y + 4), ln, font=f, fill=(6, 12, 22, 140))
+        d.text((x, y), ln, font=f, fill=WHITE)
         y += int(size * 1.08)
-    scribble(bg, 58, y + 2, min(W - 420, int(d.textlength(lines[-1], font=f)) + 20),
-             accent, width=9, amp=3, phase=seed % 5)
+    lw = int(d.textlength(lines[-1], font=f))
+    sx = (W - 60 - lw) if right else 58
+    scribble(bg, sx, y + 2, min(W - 300, lw + 22), accent, width=9, amp=3, phase=seed % 5)
     d = ImageDraw.Draw(bg)
     if parts > 1:
         tag = f"{part}/{parts}"
         tw = d.textlength(tag, font=F(26, 800)) + 34
-        drop_shadow(bg, (W - 60 - tw, 88, W - 60, 140), 26, blur=10, dy=5, alpha=100)
+        bx = 60 if right else (W - 60 - tw)
+        drop_shadow(bg, (bx, 88, bx + tw, 140), 26, blur=10, dy=5, alpha=100)
         d = ImageDraw.Draw(bg)
-        d.rounded_rectangle([W - 60 - tw, 88, W - 60, 140], radius=26, fill=accent)
-        d.text((W - 60 - tw + 17, 98), tag, font=F(26, 800), fill=INK)
-    top = y + 34
-    bottom_limit = H - 196 if note else H - 140
+        d.rounded_rectangle([bx, 88, bx + tw, 140], radius=26, fill=accent)
+        d.text((bx + 17, 98), tag, font=F(26, 800), fill=INK)
+    top = y + 40
+    bottom_limit = H - (242 if note else 150)
     if not items:
-        bg.save(out_path, quality=94)
+        bg.save(out_path, quality=95)
         return out_path
     # подбираем размер шрифта так, чтобы всё влезло в карточку
     tsize = 36
     while True:
         tf = F(tsize, 600)
-        wrapped = [wrap(it, tf, W - 300, d) for it in items]
+        wrapped = [wrap(it, tf, W - 320, d) for it in items]
         total = sum(len(w) * int(tsize * 1.32) + 26 for w in wrapped) + 30
         if top + total <= bottom_limit or tsize <= 24:
             break
         tsize -= 2
-    card = (44, top, W - 44, min(bottom_limit, top + total + 24))
+    card_h = min(total + 24, bottom_limit - top)
+    # карточка по центру свободной зоны — слайд не выглядит пустым
+    free = bottom_limit - top - card_h
+    card_top = top + max(0, free // 2)
+    card = (44, card_top, W - 44, min(bottom_limit, card_top + card_h))
     drop_shadow(bg, card, 34, blur=24, dy=14, alpha=130)
     d = ImageDraw.Draw(bg)
     d.rounded_rectangle(card, radius=34, fill=WHITE)
-    cy = top + 40
+    cy = card_top + 42
     for i, lines_i in enumerate(wrapped):
         r = 24
         cx = 100
@@ -1045,56 +1150,59 @@ def slide_info(slide, out_path, accent, seed=0, idx=0, part=1, parts=1, mood="be
             ty += int(tsize * 1.32)
         cy += len(lines_i) * int(tsize * 1.32) + 26
     if note:
-        note_pill(bg, (56, H - 190), note[:70], F(27, 600))
+        _note_callout(bg, note, accent, right=not right)
     d = ImageDraw.Draw(bg)
     _foot_strip(d, accent, "СОХРАНИ → ПОКАЖИ В ЛИЧКУ")
-    bg.save(out_path, quality=94)
+    bg.save(out_path, quality=95)
     return out_path
 
 
-def slide_info_cta(head, bullets, cta, out_path, accent, seed=0, idx=0, mood="sunset"):
-    bg, d = backdrop(mood, accent, seed, idx, blur=4, stops=SCRIM_SOFT)
+def slide_info_cta(head, bullets, cta, out_path, accent, seed=0, idx=0, mood="sunset",
+                   bg_path=None):
+    bg, d = backdrop(mood, accent, seed, idx, blur=1.4, stops=SCRIM_SOFT, bg_path=bg_path)
     d.rounded_rectangle([60, 96, 230, 112], radius=8, fill=accent)
     f, size, lines = fit_lines(d, head.upper(), W - 120, 2, 96, 54)
     y = 140
     for ln in lines:
+        d.text((63, y + 4), ln, font=f, fill=(6, 12, 22, 140))
         d.text((60, y), ln, font=f, fill=WHITE)
         y += int(size * 1.06)
     scribble(bg, 58, y + 4, 460, accent, width=9, amp=3, phase=seed % 8)
-    hand(bg, (W - 330, y - 40), "это важно", 48, WHITE, angle=-6, alpha=235)
     d = ImageDraw.Draw(bg)
-    bullets = [b for b in bullets if b][:4]
+    bullets = [norm(b) for b in bullets if str(b or "").strip()][:4]
     top = y + 60
-    row_h = 116
-    bottom = min(H - 330, top + 44 + row_h * max(1, len(bullets)))
+    row_h = 112
+    rows = [wrap(b, F(32, 700), W - 320, d)[:2] for b in bullets] or [["Напиши в личку"]]
+    bottom = min(H - 330, top + 46 + row_h * len(rows))
     box = (50, top, W - 50, bottom)
     drop_shadow(bg, box, 36, blur=26, dy=16, alpha=135)
     d = ImageDraw.Draw(bg)
     d.rounded_rectangle(box, radius=36, fill=WHITE)
-    cy = top + 44
-    for b in bullets:
-        d.ellipse([78, cy - 22, 122, cy + 22], fill=accent)
-        d.line([(88, cy + 1), (96, cy + 9), (109, cy - 8)], fill=INK, width=5, joint="curve")
-        ty = cy - 20
-        for ln in wrap(b, F(31, 700), W - 320, d)[:2]:
-            d.text((150, ty), ln, font=F(31, 700), fill=INK)
-            ty += 38
+    cy = top + 58
+    for ls in rows:
+        d.ellipse([78, cy - 24, 122, cy + 20], fill=accent)
+        d.line([(88, cy - 2), (96, cy + 6), (109, cy - 11)], fill=INK, width=5, joint="curve")
+        ty = cy - 24
+        for ln in ls:
+            d.text((150, ty), ln, font=F(32, 700), fill=INK)
+            ty += 40
         cy += row_h
-    cta = cta.upper()
-    f2 = F(38, 800)
-    tw = d.textlength(cta, font=f2)
-    while tw > W - 240 and f2.size > 24:
+    # призыв: большая кнопка + подпись «напиши в личку»
+    cta_up = cta.upper()
+    f2 = F(40, 800)
+    tw = d.textlength(cta_up, font=f2)
+    while tw > W - 200 and f2.size > 26:
         f2 = F(f2.size - 2, 800)
-        tw = d.textlength(cta, font=f2)
-    bw = min(W - 120, tw + 96)
+        tw = d.textlength(cta_up, font=f2)
+    bw = min(W - 120, tw + 100)
     bx0 = (W - bw) // 2
-    cy = H - 216
-    drop_shadow(bg, (bx0, cy, bx0 + bw, cy + 92), 46, blur=18, dy=10, alpha=130)
+    cy = H - 236
+    drop_shadow(bg, (bx0, cy, bx0 + bw, cy + 96), 48, blur=18, dy=10, alpha=135)
     d = ImageDraw.Draw(bg)
-    d.rounded_rectangle([bx0, cy, bx0 + bw, cy + 92], radius=46, fill=accent)
-    d.text((bx0 + (bw - tw) / 2, cy + 24), cta, font=f2, fill=INK)
-    _foot_strip(d, accent, "СОХРАНИ → ПОКАЖИ В ЛИЧКУ")
-    bg.save(out_path, quality=94)
+    d.rounded_rectangle([bx0, cy, bx0 + bw, cy + 96], radius=48, fill=accent)
+    d.text((bx0 + (bw - tw) / 2, cy + 25), cta_up, font=f2, fill=INK)
+    _foot_strip(d, accent, "СОХРАНИ → ПРИГОДИТСЯ")
+    bg.save(out_path, quality=95)
     return out_path
 
 
@@ -1106,16 +1214,27 @@ def render_info_carousel(title, subtitle, slides, out_dir, palette="yellow",
     accent = ACCENTS.get(palette, ACCENTS["yellow"])
     seed = _crc(title, subtitle, "info")
     paths = []
+    used = set()
+    # для каждого слайда свой фон — фото не повторяются внутри одной карусели
+    cover_bg = choose_bg("sunset", seed, 0, used)
+    if cover_bg:
+        used.add(cover_bg)
     p = os.path.join(out_dir, "slide1.jpg")
-    paths.append(slide_info_cover(title, subtitle, kicker, p, accent, seed, mood="sunset"))
+    paths.append(slide_info_cover(title, subtitle, kicker, p, accent, seed, mood="sunset",
+                                  bg_path=cover_bg or None))
     for i, s in enumerate(slides):
         mood = (moods or ["beach", "pool"])[i % len(moods or ["beach", "pool"])]
+        bg_path = choose_bg(mood, seed, i + 1, used)
+        if bg_path:
+            used.add(bg_path)
         p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
-        paths.append(slide_info(s, p, accent, seed, i + 1, i + 1, len(slides), mood=mood))
+        paths.append(slide_info(s, p, accent, seed, i + 1, i + 1, len(slides), mood=mood,
+                                bg_path=bg_path or None))
+    cta_bg = choose_bg("sunset", seed, 2, used)
     p = os.path.join(out_dir, f"slide{len(paths) + 1}.jpg")
     paths.append(slide_info_cta(cta_head or "ЗАБИРАЙ В КОПИЛКУ",
-                                cta_bullets or ["Цены и даты — в личке",
-                                                "Подберу под твои даты и бюджет",
-                                                "Напиши «хочу» — пришлю варианты"],
-                                cta, p, accent, seed, 2))
+                                cta_bullets or ["Напиши в личку — подберу тур",
+                                                "Сравню отели и цены под тебя",
+                                                "Пришлю варианты на выбор"],
+                                cta, p, accent, seed, 2, bg_path=cta_bg or None))
     return paths
