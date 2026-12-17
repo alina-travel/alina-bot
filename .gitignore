@@ -5,3 +5,4 @@ photo_cache.json.tmp
 uploads/
 demo_*.jpg
 .env
+preview_carousel/
