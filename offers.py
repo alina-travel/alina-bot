@@ -3,7 +3,10 @@ import json
 import logging
 import re
 import urllib.request
+import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from PIL import Image
 from datetime import datetime
 from html import unescape
 
@@ -299,25 +302,75 @@ def _page_photo(url):
     return m.group(1) if m else ""
 
 
+def fetch_bytes(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _score_img(data):
+    """Оценка красоты фото: вода/небо/зелень/светлые тона (0..1)."""
+    try:
+        im = Image.open(io.BytesIO(data)).convert("RGB").resize((64, 64))
+        px = list(im.getdata())
+        n = len(px) or 1
+        blue = sum(1 for r, g, b in px if b > 90 and b > r * 1.12)
+        green = sum(1 for r, g, b in px if g > 90 and g > r * 1.08 and g > b * 0.95)
+        bright = sum(1 for r, g, b in px if r + g + b > 430)
+        return round((blue * 1.2 + green * 0.8 + bright * 0.3) / n, 3)
+    except Exception:
+        return 0.0
+
+
+def _sletat_photos(url):
+    """Ищет лучший кадр отеля на Слетать.ру: возвращает (1280-превью, hd, оценка)."""
+    p = _page_photo(url)
+    m = re.match(r"https?://hotels\.sletat\.ru/i/f/(\d+)_0\.jpg", p or "")
+    if not m:
+        return "", "", 0.0
+    hid = m.group(1)
+    best = (0.0, f"https://hotels.sletat.ru/i/im/{hid}_0_1280_720_1.jpg",
+            f"https://hotels.sletat.ru/i/f/{hid}_0.jpg")
+    for idx in range(0, 5):
+        im_url = f"https://hotels.sletat.ru/i/im/{hid}_{idx}_1280_720_1.jpg"
+        try:
+            d = fetch_bytes(im_url, timeout=8)
+        except Exception:
+            continue
+        sc = _score_img(d)
+        if sc > best[0]:
+            best = (sc, im_url, f"https://hotels.sletat.ru/i/f/{hid}_{idx}.jpg")
+    return best[1], best[2], best[0]
+
+
+def _one_photo(o):
+    url = o.get("url") or ""
+    if "sletat.ru" in url:
+        return _sletat_photos(url)
+    p = _page_photo(url)
+    return (p, p, 0.0) if p else ("", "", 0.0)
+
+
 def enrich_photos(items, limit=4):
-    """Добирает главное фото отеля со страницы тура (og:image) для тех, у кого нет."""
+    """Добирает лучшее фото отеля: Слетать.ру — выбирает кадр по воде/зелени, HD для видео."""
+    for o in items:
+        if o.get("photo") and not o.get("photo_hd"):
+            o["photo_hd"] = o["photo"]
+            o.setdefault("photo_score", 0.2 if "tourvisor" in o["photo"] else 0.0)
     need = [o for o in items[:limit] if not o.get("photo") and o.get("url")]
     if not need:
         return items
     with ThreadPoolExecutor(max_workers=min(4, len(need))) as ex:
-        futs = {ex.submit(_page_photo, o["url"]): o for o in need}
+        futs = {ex.submit(_one_photo, o): o for o in need}
         for fut in as_completed(futs):
             try:
-                p = fut.result()
+                p, hd, sc = fut.result()
             except Exception:
-                p = ""
+                p, hd, sc = "", "", 0.0
+            o = futs[fut]
             if p:
-                m = re.match(r"https?://hotels\.sletat\.ru/i/f/(\d+)_0\.jpg", p)
-                if m:
-                    p = f"https://hotels.sletat.ru/i/im/{m.group(1)}_0_1280_720_1.jpg"
-                futs[fut]["photo"] = p
+                o["photo"], o["photo_hd"], o["photo_score"] = p, hd or p, sc
     return items
-
 
 SOURCES = [
     ("Tourvisor", lambda cfg: tourvisor_hot()),

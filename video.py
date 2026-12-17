@@ -3,7 +3,7 @@ import os
 import subprocess
 import urllib.request
 
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageFilter
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 FONT_BOLD = os.path.join(BASE, "assets", "fonts", "Montserrat.ttf")
@@ -52,11 +52,15 @@ def fetch_photo(url, timeout=12):
 def cover(img, size=(W, H)):
     tw, th = size
     w, h = img.size
+    small = w < 700
     k = max(tw / w, th / h)
     img = img.resize((max(tw, int(w * k + 0.5)), max(th, int(h * k + 0.5))), Image.LANCZOS)
     w, h = img.size
     left, top = (w - tw) // 2, (h - th) // 2
-    return img.crop((left, top, left + tw, top + th))
+    out = img.crop((left, top, left + tw, top + th))
+    if small:
+        out = out.filter(ImageFilter.GaussianBlur(1.1))
+    return out
 
 
 def darken(img, alpha=150):
@@ -153,11 +157,11 @@ def overlay_final(accent, cta="Пиши «хочу» в личку"):
 def plan_slides(groups, title, subtitle, accent, date_txt=""):
     groups = [g for g in (groups or []) if g.get("hotels")][:3]
     slides = []
-    first_photo = (groups[0].get("photo") if groups else "") or ""
+    first_photo = ((groups[0].get("photo_hd") or groups[0].get("photo")) if groups else "") or ""
     slides.append({"kind": "cover", "photo": first_photo, "dur": 3.5,
                    "overlay": overlay_cover(title, subtitle, accent, date_txt)})
     for i, g in enumerate(groups):
-        photo = g.get("photo") or first_photo
+        photo = g.get("photo_hd") or g.get("photo") or first_photo
         slides.append({"kind": "country", "photo": photo, "dur": 4.0,
                        "overlay": overlay_country(g.get("country", ""), g.get("hotels") or [], accent)})
     slides.append({"kind": "final", "photo": first_photo, "dur": 3.0, "overlay": overlay_final(accent)})
@@ -188,7 +192,7 @@ def render_reel(groups, title, subtitle, out_path, palette="yellow", date_txt=""
     exe = _ffmpeg_exe()
     cmd = [exe, "-y", "-loglevel", "error", "-f", "rawvideo", "-vcodec", "rawvideo",
            "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-           "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+           "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
            "-pix_fmt", "yuv420p", "-movflags", "+faststart", out_path]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     try:

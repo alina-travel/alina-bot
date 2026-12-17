@@ -1218,17 +1218,20 @@ async def make_digest(kind="all", country="all", topic=""):
     for o in candidates:
         if o not in top:
             top.append(o)
-        if len(top) >= 4:
+        if len(top) >= 10:
             break
-    await asyncio.to_thread(offers.enrich_photos, top, 4)
-    photos = [o for o in top if o.get("photo")]
+    await asyncio.to_thread(offers.enrich_photos, top, 10)
+    photos = sorted([o for o in top if o.get("photo")],
+                    key=lambda o: -(o.get("photo_score") or 0))[:4]
     meta = _carousel_meta(a, items, kind, country, topic)
     meta["topic"] = topic
     meta["photos"] = [o["photo"] for o in photos]
+    meta["photos_hd"] = [o.get("photo_hd") or o["photo"] for o in photos]
     meta["palette"] = "pink" if topic in ("xmas", "may") else "yellow"
     for i, g in enumerate(meta.get("groups") or []):
         if not g.get("photo") and meta["photos"]:
             g["photo"] = meta["photos"][i % len(meta["photos"])]
+            g["photo_hd"] = meta["photos_hd"][i % len(meta["photos_hd"])]
     text = _strip_aviasales(text)
     return text, sources_info, photos, meta
 
@@ -1267,11 +1270,14 @@ def _carousel_meta(a, items, kind, country, topic=""):
                 break
             groups.append({"country": c, "hotels": [pack(o) for o in arr[:3]],
                            "photo": next((o.get("photo") for o in arr if o.get("photo")), ""),
+                           "photo_hd": next((o.get("photo_hd") or o.get("photo") for o in arr if o.get("photo")), ""),
                            "dates_txt": _dates_txt(arr)})
         return {"kind": kind, "country": country, "groups": groups}
     photo = next((o.get("photo") for o in (lst or []) if o.get("photo")), "")
     groups.append({"country": c, "hotels": [pack(o) for o in (lst or [])],
-                   "photo": photo, "dates_txt": _dates_txt(lst or [])})
+                   "photo": photo,
+                   "photo_hd": next((o.get("photo_hd") or o.get("photo") for o in (lst or []) if o.get("photo")), photo),
+                   "dates_txt": _dates_txt(lst or [])})
     return {"kind": kind, "country": country, "groups": groups}
 
 
