@@ -11,6 +11,7 @@ from telegram.ext import (Application, ApplicationHandlerStop, CallbackQueryHand
                           ConversationHandler, MessageHandler, filters, ContextTypes)
 import carousel
 import offers
+import ideas
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("bot")
@@ -220,8 +221,13 @@ CLIENT_KB = ReplyKeyboardMarkup(
 REM_KB = ReplyKeyboardMarkup(
     [["➕ Добавить напоминание", "📋 Напоминания"], ["◀️ Меню"]], resize_keyboard=True)
 CONTENT_KB = ReplyKeyboardMarkup(
-    [["🔄 Ещё вариант", "✂️ Короче"], ["💾 Сохранить", "🎨 Новая тема"],
+    [["🎬 Идеи рилсов", "📝 Идеи постов"],
+     ["🖼 Инфо-карусель", "📰 Новости туризма"],
+     ["🗓 Контент-план", "✍️ Пост по теме"],
      ["📋 Сохранённые", "◀️ Меню"]], resize_keyboard=True)
+CONTENT_POST_KB = ReplyKeyboardMarkup(
+    [["🔄 Ещё вариант", "✂️ Короче"], ["💾 Сохранить", "🎨 Новая тема"],
+     ["🎬 Идеи рилсов", "📝 Идеи постов"], ["◀️ Меню"]], resize_keyboard=True)
 CANCEL_KB = ReplyKeyboardMarkup([["❌ Отмена"]], resize_keyboard=True)
 
 (H_RESORT, H_NAME, H_STARS, H_PRICE, H_NIGHTS, H_URL, H_NOTE, H_TAGS) = range(8)
@@ -383,6 +389,7 @@ def ct_stop(context):
     ct = context.user_data.get("ct")
     if ct:
         ct["wait"] = False
+        ct["stage"] = None
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await guard(update):
@@ -435,7 +442,7 @@ async def menu(update, context):
     elif "Напоминал" in t:
         await reminders_list(update)
     elif "Контент" in t:
-        await ct_prompt(update, context)
+        await content_menu(update, context)
     else:
         await start(update, context)
 
@@ -793,31 +800,253 @@ async def r_note(update, context):
         reply_markup=REM_KB)
     return ConversationHandler.END
 
+_NUM_RE = re.compile(r"^\D*(\d{1,2})\D*$")
+_KIND_TITLES = {"trigger": "🎯 Триггерные посты", "info": "📚 Информационные посты",
+                "selling": "💰 Продающие посты", "mix": "📝 Идеи постов"}
+CAROUSEL_TOPICS = [
+    "Стамбул: куда сходить",
+    "Куда поехать в этом месяце",
+    "Что входит в тур и за что доплачиваешь",
+    "Отель с детьми: что важно",
+]
+
+def _ct_state(context):
+    return context.user_data.setdefault("ct", {})
+
+async def _typing(context, chat_id, action=ChatAction.TYPING):
+    try:
+        await context.bot.send_chat_action(chat_id, action)
+    except Exception:
+        pass
+
+async def _reply_html(update, text, kb=None):
+    text = (text or "")[:4000]
+    try:
+        await update.message.reply_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        await update.message.reply_text(re.sub(r"<[^>]+>", "", text), reply_markup=kb)
+
+async def content_menu(update, context):
+    ct = _ct_state(context)
+    ct["wait"] = False
+    await update.message.reply_text(
+        "🎨 <b>Контент-помощник</b>\n\n"
+        "Всё, что можно сделать одной кнопкой:\n\n"
+        "🎬 <b>Идеи рилсов</b> — 8 идей, которые реально снять на телефон за 5 минут. "
+        "Напиши номер идеи — пришлю сценарий: заголовок, хук, триггер, кадры и подпись.\n"
+        "📝 <b>Идеи постов</b> — триггерные, информационные и продающие. "
+        "Номер идеи — готовый пост для Инсты и ТГ.\n"
+        "🖼 <b>Инфо-карусель</b> — напиши тему («Стамбул: куда сходить»), нарисую слайды.\n"
+        "📰 <b>Новости туризма</b> — свежие новости: пост для ТГ + карусель.\n"
+        "🗓 <b>Контент-план</b> — что публиковать на неделю вперёд.\n"
+        "✍️ <b>Пост по теме</b> — напиши тему, сделаю пост для Инсты и ТГ.\n"
+        "📋 <b>Сохранённые</b> — посты, которые ты сохранила.\n\n"
+        "Выбирай 👇",
+        parse_mode="HTML", reply_markup=CONTENT_KB)
+
+# ── идеи рилсов ─────────────────────────────────────────────
+
+async def _build_reel_ideas(n=8):
+    try:
+        txt = await ai(ideas.reel_ideas_messages(n), 0.9)
+        items = ideas.parse_ideas(txt)[:n]
+    except Exception as e:
+        log.warning("reel ideas ai: %s", e)
+        items = []
+    if not items:
+        items = ideas.reel_ideas_fallback(n)
+    return items
+
+async def ct_ideas_reels(update, context):
+    ct = _ct_state(context)
+    ct["wait"] = False
+    await _typing(context, update.effective_chat.id)
+    items = await _build_reel_ideas(8)
+    ct["ideas_reels"] = items
+    ct["wait"] = "pick_reel"
+    await _reply_html(update, ideas.format_reel_ideas(items), CONTENT_KB)
+
+# ── идеи постов ─────────────────────────────────────────────
+
+def _ideas_kind_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎯 Триггерные", callback_data="cti|trigger"),
+         InlineKeyboardButton("📚 Информационные", callback_data="cti|info")],
+        [InlineKeyboardButton("💰 Продающие", callback_data="cti|selling"),
+         InlineKeyboardButton("🎲 Всё вперемешку", callback_data="cti|mix")],
+    ])
+
+async def _build_post_ideas(kind="mix", n=8):
+    try:
+        txt = await ai(ideas.post_ideas_messages(kind, n), 0.9)
+        items = ideas.parse_ideas(txt)[:n]
+    except Exception as e:
+        log.warning("post ideas ai: %s", e)
+        items = []
+    if not items:
+        items = ideas.post_ideas_fallback(kind, n)
+    return items
+
+async def ct_ideas_posts(update, context):
+    ct = _ct_state(context)
+    ct["wait"] = False
+    await _typing(context, update.effective_chat.id)
+    items = await _build_post_ideas("mix", 8)
+    ct["ideas_posts"] = items
+    ct["wait"] = "pick_post"
+    await _reply_html(update, ideas.format_post_ideas(items, _KIND_TITLES["mix"]),
+                      _ideas_kind_kb())
+
+async def ct_ideas_kind_cb(update, context):
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    parts = (q.data or "").split("|")
+    kind = parts[1] if len(parts) > 1 else "mix"
+    if kind not in _KIND_TITLES:
+        kind = "mix"
+    await q.answer("Собираю идеи…")
+    ct = _ct_state(context)
+    items = await _build_post_ideas(kind, 8)
+    ct["ideas_posts"] = items
+    ct["wait"] = "pick_post"
+    text = ideas.format_post_ideas(items, _KIND_TITLES[kind])[:4000]
+    try:
+        await q.edit_message_text(text, parse_mode="HTML", reply_markup=_ideas_kind_kb())
+    except Exception:
+        try:
+            await context.bot.send_message(q.message.chat_id, re.sub(r"<[^>]+>", "", text),
+                                           reply_markup=_ideas_kind_kb())
+        except Exception as e:
+            log.warning("ideas kind send: %s", e)
+
+# ── сценарий Reels ──────────────────────────────────────────
+
+async def _send_reel_script(update, context, theme, facts="", duration=18, prev=""):
+    ct = _ct_state(context)
+    chat_id = update.effective_chat.id
+    await _typing(context, chat_id)
+    d = None
+    try:
+        msgs = ideas.reel_script_messages(theme, facts, duration)
+        if prev:
+            msgs.append({"role": "user", "content":
+                         "Сделай ДРУГОЙ вариант — другой хук и другие кадры. "
+                         "Прошлый вариант не повторяй:\n" + prev[:900]})
+        txt = await ai(msgs, 0.95 if prev else 0.9)
+        d = ideas.parse_reel_script(txt)
+    except Exception as e:
+        log.warning("reel script ai: %s", e)
+    if not d or not (d.get("title") or d.get("hook") or d.get("shots")):
+        d = ideas.reel_script_fallback(theme, None)
+    html = ideas.format_reel_script(d, duration)
+    plain = re.sub(r"<[^>]+>", "", html)
+    ct["kind"] = "reel"
+    ct["topic"] = theme
+    ct["duration"] = duration
+    ct["text"] = plain
+    ct["wait"] = False
+    try:
+        await context.bot.send_message(chat_id, html[:4000], parse_mode="HTML",
+                                       reply_markup=CONTENT_POST_KB)
+    except Exception:
+        await context.bot.send_message(chat_id, plain[:4000], reply_markup=CONTENT_POST_KB)
+
+# ── выбор идеи из списка / тема поста ───────────────────────
+
 async def ct_prompt(update, context):
-    context.user_data.setdefault("ct", {})["wait"] = True
+    ct = _ct_state(context)
+    ct["wait"] = "topic"
     await ask(update,
-              "🎨 О чём пост? Напиши тему, страну или отель.\n\n"
+              "✍️ О чём пост? Напиши тему, страну или отель.\n\n"
               "Например: «Турция в мае с детьми» или «почему Хайнань дешевле Пхукета».")
 
 async def ct_input(update, context):
     ct = context.user_data.get("ct") or {}
-    if not ct.get("wait"):
+    wait = ct.get("wait")
+    if not wait:
         return
-    topic = (update.message.text or "").strip()
-    if len(topic) < 3:
+    text = (update.message.text or "").strip()
+    if wait == "pick_reel":
+        await _reel_pick(update, context, text)
+        return
+    if wait == "pick_post":
+        await _post_pick(update, context, text)
+        return
+    if wait == "carousel":
+        if len(text) < 3:
+            await update.message.reply_text(
+                "Слишком коротко. Напиши тему карусели чуть подробнее.",
+                reply_markup=CONTENT_KB)
+            return
+        await ct_carousel_go(update, context, text)
+        return
+    if len(text) < 3:
         await ask(update, "Слишком коротко. Напиши тему чуть подробнее.")
         return
     ct["wait"] = False
-    ct["topic"] = topic
+    ct["topic"] = text
     ct["text"] = ""
     context.user_data["ct"] = ct
-    await ct_generate(update, context, topic, mode="new")
+    await ct_generate(update, context, text, mode="new")
+
+async def _reel_pick(update, context, text):
+    ct = _ct_state(context)
+    items = ct.get("ideas_reels") or []
+    m = _NUM_RE.match(text)
+    if m and items:
+        i = int(m.group(1))
+        if not (1 <= i <= len(items)):
+            await update.message.reply_text(
+                f"Идеи у меня с 1 по {len(items)}. Напиши номер из списка.",
+                reply_markup=CONTENT_KB)
+            return
+        idea, fmt, hook = items[i - 1]
+        theme = idea
+        if fmt:
+            theme += f". Формат съёмки: {fmt}"
+        if hook:
+            theme += f". Хук: {hook}"
+        ct["wait"] = False
+        await _send_reel_script(update, context, theme)
+        return
+    if len(text) >= 3 and not m:
+        ct["wait"] = False
+        await _send_reel_script(update, context, text)
+        return
+    await update.message.reply_text(
+        "Напиши номер идеи из списка (например 3) — пришлю сценарий. "
+        "Или свою тему — например «Турция в мае».", reply_markup=CONTENT_KB)
+
+async def _post_pick(update, context, text):
+    ct = _ct_state(context)
+    items = ct.get("ideas_posts") or []
+    m = _NUM_RE.match(text)
+    if m and items:
+        i = int(m.group(1))
+        if not (1 <= i <= len(items)):
+            await update.message.reply_text(
+                f"Идеи у меня с 1 по {len(items)}. Напиши номер из списка.",
+                reply_markup=CONTENT_KB)
+            return
+        kind, topic, about = items[i - 1]
+        theme = topic + (f" — {about}" if about else "") + (f" ({kind})" if kind else "")
+        ct["wait"] = False
+        ct["topic"] = theme
+        await ct_generate(update, context, theme, mode="new")
+        return
+    if len(text) >= 3 and not m:
+        ct["wait"] = False
+        ct["topic"] = text
+        await ct_generate(update, context, text, mode="new")
+        return
+    await update.message.reply_text(
+        "Напиши номер идеи из списка (например 2) — сделаю готовый пост. "
+        "Или свою тему — например «Турция в мае с детьми».", reply_markup=CONTENT_KB)
 
 async def ct_generate(update, context, topic, mode="new", prev=None):
-    try:
-        await update.message.chat.send_action(ChatAction.TYPING)
-    except Exception:
-        pass
+    await _typing(context, update.effective_chat.id)
     msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
     if mode == "more":
         user = (f"Тема поста: {topic}\n\nСделай ДРУГОЙ вариант: другой заголовок-крючок, "
@@ -838,16 +1067,29 @@ async def ct_generate(update, context, topic, mode="new", prev=None):
         text = await ai(msgs, temp)
     except Exception as e:
         log.warning("content ai error: %s", e)
+        text = ideas.post_fallback(topic)
+        ct = _ct_state(context)
+        ct["kind"] = "post"
+        ct["topic"] = topic
+        ct["text"] = text
         await update.message.reply_text(
-            f"😔 ИИ не ответил ({e}).\nПопробуй «🔄 Ещё вариант» или новую тему.",
-            reply_markup=CONTENT_KB)
+            "⚠️ ИИ не ответил — держи готовую заготовку, её можно сразу сохранить:\n\n"
+            + text[:3800], reply_markup=CONTENT_POST_KB)
         return
     text = _strip_aviasales(fix_links(text))
-    context.user_data.setdefault("ct", {})["text"] = text
-    await update.message.reply_text(text[:4000], reply_markup=CONTENT_KB)
+    ct = _ct_state(context)
+    ct["kind"] = "post"
+    ct["topic"] = topic
+    ct["text"] = text
+    await update.message.reply_text(text[:4000], reply_markup=CONTENT_POST_KB)
 
 async def ct_more(update, context):
     ct = context.user_data.get("ct") or {}
+    if ct.get("kind") == "reel" and ct.get("topic"):
+        await _send_reel_script(update, context, ct["topic"],
+                                duration=ct.get("duration") or 18,
+                                prev=ct.get("text") or "")
+        return
     if not ct.get("topic"):
         await ct_prompt(update, context)
         return
@@ -855,6 +1097,10 @@ async def ct_more(update, context):
 
 async def ct_shorter(update, context):
     ct = context.user_data.get("ct") or {}
+    if ct.get("kind") == "reel" and ct.get("topic"):
+        await _send_reel_script(update, context, ct["topic"], duration=12,
+                                prev=ct.get("text") or "")
+        return
     if not ct.get("text"):
         await ct_prompt(update, context)
         return
@@ -872,8 +1118,8 @@ async def ct_save(update, context):
                  datetime.now().isoformat(timespec="seconds")))
     con.commit()
     con.close()
-    await update.message.reply_text("💾 Сохранила ✅\nНовый пост — кнопка «🎨 Новая тема».",
-                                    reply_markup=CONTENT_KB)
+    await update.message.reply_text("💾 Сохранила ✅\nСмотри «📋 Сохранённые».",
+                                    reply_markup=CONTENT_POST_KB)
 
 async def content_list(update, context=None):
     con = db()
@@ -888,6 +1134,210 @@ async def content_list(update, context=None):
         body = (r["text"] or "")[:3400]
         kb = CONTENT_KB if i == len(rows) - 1 else None
         await update.message.reply_text(head + body, reply_markup=kb)
+
+# ── инфо-карусель ───────────────────────────────────────────
+
+def _carousel_topic_kb():
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(t, callback_data=f"ctc|{i}")]
+         for i, t in enumerate(CAROUSEL_TOPICS)])
+
+async def _send_photos(context, chat_id, paths, caption=""):
+    files, media = [], []
+    for i, p in enumerate(paths):
+        try:
+            fh = open(p, "rb")
+        except Exception as e:
+            log.warning("open slide %s: %s", p, e)
+            continue
+        files.append(fh)
+        media.append(InputMediaPhoto(media=fh, caption=caption if i == 0 else ""))
+    ok = False
+    if media:
+        try:
+            await context.bot.send_media_group(chat_id, media)
+            ok = True
+        except Exception as e:
+            log.warning("info carousel send: %s", e)
+    for fh in files:
+        try:
+            fh.close()
+        except Exception:
+            pass
+    return ok
+
+async def _make_info_carousel(context, chat_id, topic, news=None, slides=4):
+    await _typing(context, chat_id, ChatAction.UPLOAD_PHOTO)
+    data = None
+    if news:
+        try:
+            txt = await ai(ideas.news_carousel_messages(news, slides), 0.8)
+            data = ideas.parse_carousel(txt)
+        except Exception as e:
+            log.warning("news carousel ai: %s", e)
+        if not data or len(data.get("slides") or []) < 2:
+            data = ideas.news_carousel_fallback(news, slides)
+    else:
+        try:
+            txt = await ai(ideas.carousel_messages(topic, slides), 0.85)
+            data = ideas.parse_carousel(txt)
+        except Exception as e:
+            log.warning("carousel ai: %s", e)
+        if not data or len(data.get("slides") or []) < 2:
+            data = ideas.carousel_fallback(topic) or None
+    if not data or not data.get("slides"):
+        return False
+    title = (data.get("title") or topic or "Карусель").strip()[:60]
+    out_dir = f"/tmp/info_{chat_id}_{int(time.time())}"
+    palettes = list(carousel.ACCENTS.keys()) or ["yellow"]
+    palette = palettes[len(title) % len(palettes)]
+    try:
+        paths = await asyncio.to_thread(
+            carousel.render_info_carousel,
+            title, (data.get("subtitle") or "").strip()[:120], data["slides"], out_dir,
+            palette=palette, kicker=(data.get("kicker") or "").strip()[:24],
+            cta=(data.get("cta") or "Пиши в личку").strip()[:40],
+            cta_head=data.get("cta_head") or None,
+            cta_bullets=data.get("cta_bullets") or None)
+    except Exception as e:
+        log.warning("info carousel render: %s", e)
+        return False
+    ok = False
+    if paths:
+        ok = await _send_photos(context, chat_id, paths,
+                                "🖼 Карусель готова — сохрани фото и выложи в Instagram")
+    for p in paths or []:
+        try:
+            os.remove(p)
+        except Exception:
+            pass
+    try:
+        os.rmdir(out_dir)
+    except Exception:
+        pass
+    return ok
+
+async def ct_carousel_prompt(update, context):
+    ct = _ct_state(context)
+    ct["wait"] = "carousel"
+    await update.message.reply_text(
+        "🖼 <b>Инфо-карусель</b>\n\n"
+        "Напиши тему одной строкой — например «Стамбул: куда сходить» "
+        "или «Куда поехать в мае с детьми».\n"
+        "Или выбери готовую 👇", parse_mode="HTML", reply_markup=_carousel_topic_kb())
+
+async def ct_carousel_go(update, context, topic):
+    chat_id = update.effective_chat.id
+    ct = _ct_state(context)
+    ct["wait"] = False
+    ok = await _make_info_carousel(context, chat_id, topic)
+    if ok:
+        await update.message.reply_text(
+            "🖼 Готово ✅ Сохрани фото и выложи в Instagram.\n"
+            "Ещё карусель — напиши тему текстом или жми «🖼 Инфо-карусель».",
+            reply_markup=CONTENT_KB)
+    else:
+        await update.message.reply_text(
+            "😔 Не получилось нарисовать карусель по этой теме. "
+            "Попробуй другую формулировку или «Стамбул: куда сходить».",
+            reply_markup=CONTENT_KB)
+
+async def ct_carousel_topic_cb(update, context):
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    try:
+        i = int((q.data or "").split("|")[1])
+    except (IndexError, ValueError):
+        i = 0
+    topic = CAROUSEL_TOPICS[i % len(CAROUSEL_TOPICS)]
+    await q.answer("Рисую карусель…")
+    _ct_state(context)["wait"] = False
+    ok = await _make_info_carousel(context, q.message.chat_id, topic)
+    if ok:
+        await context.bot.send_message(
+            q.message.chat_id,
+            f"🖼 Карусель «{topic}» готова ✅\n"
+            "Следующая тема — просто напиши её текстом.", reply_markup=CONTENT_KB)
+    else:
+        await context.bot.send_message(
+            q.message.chat_id, "😔 Не получилось нарисовать карусель. Попробуй ещё раз.",
+            reply_markup=CONTENT_KB)
+
+# ── новости туризма ─────────────────────────────────────────
+
+async def ct_news(update, context):
+    ct = _ct_state(context)
+    ct["wait"] = False
+    chat_id = update.effective_chat.id
+    await update.message.reply_text("📰 Собираю свежие новости туризма — 5–10 секунд…")
+    try:
+        news = await asyncio.to_thread(ideas.fetch_news, 12)
+    except Exception as e:
+        log.warning("news fetch: %s", e)
+        news = []
+    if not news:
+        await update.message.reply_text(
+            "😔 Не смогла собрать новости (ленты не ответили). Попробуй через пару минут.",
+            reply_markup=CONTENT_KB)
+        return
+    today = datetime.now(BOT_TZ).strftime("%d.%m")
+    head = "\n".join(f"- [{n['source']}] {n['title']}: {n.get('desc', '')}"
+                     for n in news[:6])
+    await _typing(context, chat_id)
+    post = ""
+    try:
+        post = await ai([
+            {"role": "system", "content": ideas.VOICE},
+            {"role": "user", "content": (
+                f"Вот свежие новости туризма на {today}:\n{head}\n\n"
+                "Напиши короткий пост для Telegram-канала турагента (400–700 знаков): "
+                "3–4 главные новости простыми словами, что это значит для туристов. "
+                "Каждый пункт — 1–2 предложения, эмодзи по делу, в конце вопрос подписчикам. "
+                "Только факты из новостей, ничего не выдумывай. Без markdown, "
+                "без заголовка «Пост» — сразу готовый текст.")}], 0.8)
+    except Exception as e:
+        log.warning("news post ai: %s", e)
+    post = (post or "").strip()
+    if not post:
+        post = (f"📰 Новости туризма — {today}\n\n"
+                + "\n".join(f"• {n['title']} ({n['source']})" for n in news[:5]))
+    post = _strip_aviasales(fix_links(post))
+    ct["kind"] = "post"
+    ct["topic"] = f"Новости туризма {today}"
+    ct["text"] = post
+    await update.message.reply_text(post[:4000], reply_markup=CONTENT_POST_KB)
+    links = "\n".join(f"• {n['source']}: {n['link']}" for n in news[:5])
+    if links:
+        await update.message.reply_text("🔗 Источники:\n" + links[:3800])
+    ok = await _make_info_carousel(context, chat_id, "Новости туризма",
+                                   news=news, slides=3)
+    if ok:
+        await update.message.reply_text(
+            "📰 Готово: пост для ТГ + карусель ✅\n"
+            "Сохранить пост — «💾 Сохранить».", reply_markup=CONTENT_POST_KB)
+    else:
+        await update.message.reply_text(
+            "Пост готов ✅, а карусель не получилась — попробуй ещё раз чуть позже.",
+            reply_markup=CONTENT_POST_KB)
+
+# ── контент-план ────────────────────────────────────────────
+
+async def ct_plan(update, context):
+    ct = _ct_state(context)
+    ct["wait"] = False
+    await _typing(context, update.effective_chat.id)
+    today = datetime.now(BOT_TZ)
+    items = []
+    try:
+        txt = await ai(ideas.content_plan_messages(7, today.strftime("%d.%m")), 0.85)
+        items = ideas.parse_plan(txt, 7)
+    except Exception as e:
+        log.warning("plan ai: %s", e)
+    if len(items) < 3:
+        items = ideas.plan_fallback(7, today)
+    await _reply_html(update, ideas.format_plan(items), CONTENT_KB)
 
 async def check_reminders(context: ContextTypes.DEFAULT_TYPE):
     """Запускается каждые 5 минут: шлёт напоминания, когда наступили дата и время."""
@@ -1058,12 +1508,10 @@ def _manual_posts(a, items, kind="all", country="all"):
           f"Пиши «хочу» в личку — подберу под твои даты 💌\n\n{_hash_tags(o)}")
     tg = (f"🔥 {base}\n\n"
           f"Пиши в личку — подберу и забронирую 💌")
-    reels = (f"🎬 REELS (15–25 сек) — два простых варианта\n"
-             f"А. Говорящая голова: «{loc} — {price_txt}{who}. {stars}{o['hotel']}, {_nights_txt(o.get('nights'))}, {o.get('meal') or ''}. "
-             f"Цены растут ближе к дате — пиши «хочу» в личку, подберу под твои даты».\n"
-             f"На экране: «{loc}» → «{price_txt}» → «Пиши «хочу» в личку»\n"
-             f"Б. Скринкаст: покажи эту карусель/карточку тура в телефоне, закадровый текст тот же.\n"
-             f"Субтитры крупные, ничего снимать и искать реквизит не нужно.")
+    reels_theme = f"{loc}: {stars}{o['hotel']}"
+    reels_facts = ideas.facts_from_tour(
+        o, price_txt=f"{price_txt}{who}", nights_txt=_nights_txt(o.get("nights")), lock_place=loc)
+    reels = _reel_plain(ideas.reel_script_fallback(reels_theme, reels_facts))
     return "\n\n📱 INSTAGRAM\n" + ig + "\n\n✈️ TELEGRAM\n" + tg + "\n\n" + reels
 
 
@@ -1129,10 +1577,18 @@ DIGEST_PROMPT = """Ты — ассистент турагента Алины. Т
 
 3) Пост для TELEGRAM (400–700 знаков, 1–2 лучших варианта с ценами и ссылками на тур, в конце призыв писать в личку; ссылки на авиабилеты и Авиасейлс НЕ добавляй — пост только про туры).
 4) Пост для INSTAGRAM (700–1100 знаков, крючок в первой строке, 3–5 абзацев, пара эмодзи, призыв в личку/комменты, 8–10 хэштегов).
-5) Сценарий REELS — только реалистичные варианты, которые автор запишет сама без актёров и реквизита:
-   Вариант А «говорящая голова» (20–30 сек): хук первой фразой, 2–3 коротких факта о лучшем туре, призыв написать в личку — с текстом речи и подсказками на экране.
-   Вариант Б «скринкаст/слайдшоу»: автор показывает карточки туров из бота или фото отеля с крупными субтитрами, закадровый текст.
-   Запрещено придумывать сцены с детьми, пляжем, замками из песка, бокалами, актёрами и реквизитом.
+5) Сценарий REELS — только то, что автор реально запишет сама на телефон за 5 минут: селфи-видео (говорящая голова), скринкаст карточки тура, крупный текст на экране. Без актёров, детей, пляжа, бокалов, замков из песка и реквизита. Строго по блокам, каждый с новой строки:
+   ЗАГОЛОВОК: короткое название ролика
+   ХУК (0–3 с): первая фраза, которая останавливает скролл
+   ТРИГГЕР: боль или инсайт, из-за которого досмотрят до конца
+   КАДР 1 (0–3 с): что в кадре и что говоришь
+   КАДР 2 (3–8 с): …
+   КАДР 3 (8–14 с): …
+   КАДР 4 (14–18 с): …
+   ТЕКСТ НА ЭКРАНЕ: 2–3 короткие надписи через |
+   ЧТО СКАЗАТЬ: связный текст озвучки, 30–50 слов
+   ПОДПИСЬ: подпись под ролик 250–400 знаков с призывом написать в личку
+   ХЭШТЕГИ: 6–10 хэштегов через пробел
 
 Пиши по-русски, живо, без канцелярита. Не выдумывай отелей, цен и дат — только из данных. Разметку «###» и «**» не используй.
 Формат ответа строго:
@@ -1499,12 +1955,53 @@ def _part_fallback(what, digest_text):
                 "#море #отпуск #горящиеТуры #путешествия #туризм #отдых #путёвки #турнаморе "
                 "#кудапоехать #отпусксдетьми")[:3900]
     if what == "reels":
-        return ("🎬 REELS (15–25 сек) — два простых варианта\n"
-                "А. Говорящая голова: «" + core.replace("\n", " ")[:400] +
-                "». Цены растут ближе к дате — пиши «хочу» в личку.\n"
-                "Б. Скринкаст: покажи эту карусель в телефоне, закадровый текст тот же. "
-                "Субтитры крупные, ничего снимать не нужно.")[:3900]
+        theme = ""
+        for ln in core.splitlines():
+            t = ln.strip().lstrip("•-—–*0123456789. ").strip()
+            if len(t) > 8 and "включено" not in t.lower():
+                theme = t[:120]
+                break
+        return _reel_plain(ideas.reel_script_fallback(theme, None))[:3900]
     return ""
+
+
+def _reel_plain(d, duration=18):
+    """Сценарий Reels простым текстом (без HTML), с шапкой «🎬 REELS»."""
+    html = ideas.format_reel_script(d, duration) or ""
+    body = "\n".join(html.splitlines()[1:]).strip()
+    head = f"🎬 REELS — {duration} сек"
+    return (head + "\n" + re.sub(r"<[^>]+>", "", body)).strip()
+
+
+def _digest_reel_brief(meta):
+    """Тема и факты для сценария Reels из сохранённой подборки туров."""
+    hotels = []
+    for g in meta.get("groups") or []:
+        c = (g.get("country") or "").strip()
+        for h in (g.get("hotels") or []):
+            if h.get("hotel"):
+                hotels.append((c, h))
+    if not hotels:
+        return "", ""
+    loc0 = ", ".join(x for x in (hotels[0][0], (hotels[0][1].get("resort") or "").strip()) if x)
+    h0 = hotels[0][1]
+    theme = f"{loc0}: {('{}* '.format(h0['stars']) if h0.get('stars') else '')}{h0['hotel']}"
+    lines = []
+    for c, h in hotels[:4]:
+        loc = ", ".join(x for x in (c, (h.get("resort") or "").strip()) if x)
+        name = f"{h.get('stars')}* {h.get('hotel')}" if h.get("stars") else h.get("hotel")
+        bits = [f"{loc}: {name}" if loc else name]
+        if h.get("nights"):
+            bits.append(f"{h['nights']} ноч.")
+        if h.get("date_from"):
+            bits.append(f"выезд {h['date_from']}")
+        if h.get("meal"):
+            bits.append(h["meal"])
+        if h.get("price"):
+            note = (h.get("price_note") or "").strip()
+            bits.append(f"{h['price']} ₽" + (f" {note}" if note else ""))
+        lines.append("- " + " · ".join(x for x in bits if x))
+    return theme, "\n".join(lines)
 
 
 def _split_parts(text):
@@ -1679,6 +2176,11 @@ async def digest_part_cb(update: Update, context):
         for chunk in _split_for_tg(txt):
             await context.bot.send_message(chat, chunk)
         return
+    if what == "reels":
+        theme, facts = _digest_reel_brief(meta)
+        if theme:
+            await _send_reel_script(update, context, theme, facts)
+            return
     txt = saved.get(what) or ""
     if not txt:
         txt = _part_fallback(what, saved.get("digest") or row["text"] or "")
@@ -1954,8 +2456,16 @@ def main():
     app.add_handler(CallbackQueryHandler(digest_go, pattern=r"^dggo$"))
     app.add_handler(CallbackQueryHandler(digest_part_cb, pattern=r"^dgp\|"))
     app.add_handler(CallbackQueryHandler(digest_topic, pattern=r"^dgt\|"))
-    app.add_handler(MessageHandler(filters.Regex(r"^(?:🎨\s*)?Новая\s+тема$"), ct_prompt))
+    app.add_handler(MessageHandler(filters.Regex(r"^(?:🎬\s*)?Идеи\s+рилсов$"), ct_ideas_reels))
+    app.add_handler(MessageHandler(filters.Regex(r"^(?:📝\s*)?Идеи\s+постов$"), ct_ideas_posts))
+    app.add_handler(MessageHandler(filters.Regex(r"^(?:🖼\s*)?Инфо-?карусель$"), ct_carousel_prompt))
+    app.add_handler(MessageHandler(filters.Regex(r"^(?:📰\s*)?Новости\s+туризма$"), ct_news))
+    app.add_handler(MessageHandler(filters.Regex(r"^(?:🗓\s*)?Контент-?план$"), ct_plan))
+    app.add_handler(MessageHandler(
+        filters.Regex(r"^(?:(?:🎨|✍️)\s*)?(?:Новая\s+тема|Пост\s+по\s+теме)$"), ct_prompt))
     app.add_handler(MessageHandler(filters.Regex(r"^(?:📋\s*)?Сохранённые$"), content_list))
+    app.add_handler(CallbackQueryHandler(ct_ideas_kind_cb, pattern=r"^cti\|"))
+    app.add_handler(CallbackQueryHandler(ct_carousel_topic_cb, pattern=r"^ctc\|"))
     app.add_handler(MessageHandler(filters.Regex(CANCEL_RE), cancel_plain))
     app.add_handler(MessageHandler(filters.Regex(NAV_RE), menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ct_input))
