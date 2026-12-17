@@ -80,11 +80,12 @@ def pill(draw, x, y, text, font, bg=WHITE, fg=DARK, padx=34, pady=18, radius=26)
     return box[3]
 
 
-def fit_title(draw, text, max_w, start=112, min_size=62, weight=800):
+def fit_title(draw, text, max_w, start=112, min_size=58, weight=800, max_lines=3):
     size = start
     while size > min_size:
         f = F(size, weight)
-        if all(draw.textlength(ln, font=f) <= max_w for ln in wrap(text, f, max_w, draw)):
+        lines = wrap(text, f, max_w, draw)
+        if len(lines) <= max_lines and all(draw.textlength(ln, font=f) <= max_w for ln in lines):
             return f, size
         size -= 4
     return F(min_size, weight), min_size
@@ -97,7 +98,11 @@ def slide_cover(title, subtitle, meta_lines, photo, out_path, accent):
     lines = wrap(title.upper(), f, W - 120, d)
     y = draw_lines(d, lines, 60, y, f, WHITE, int(size * 1.06))
     y += 30
-    y = pill(d, 60, y, subtitle.upper(), F(38, 700), bg=WHITE, fg=DARK) + 34
+    sub_txt = subtitle.upper()
+    sub_size = 38
+    while sub_size > 24 and d.textlength(sub_txt, font=F(sub_size, 700)) > W - 190:
+        sub_size -= 2
+    y = pill(d, 60, y, sub_txt, F(sub_size, 700), bg=WHITE, fg=DARK) + 34
     for ln in meta_lines:
         d.text((60, y), ln.upper(), font=F(32, 600), fill=accent)
         y += 46
