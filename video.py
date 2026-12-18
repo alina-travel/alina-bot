@@ -120,7 +120,10 @@ def overlay_country(country, hotels, accent):
     d.rectangle([0, 0, W, H], fill=(8, 12, 20, 120))
     d.text((40, 110), country.upper(), font=F(72, 800), fill=WHITE)
     if hotels:
-        d.text((40, 200), f"от {hotels[0]['price']:,} ₽ на двоих".replace(",", " "), font=F(34, 700), fill=accent)
+        cheapest = min(hotels, key=lambda h: h['price'])
+        label = cheapest['price_note'].split(' (')[0]
+        amount = f"{cheapest['price']:,}".replace(',', ' ')
+        d.text((40, 200), f"от {amount} ₽ {label}", font=F(34, 700), fill=accent)
     top = 280
     n = max(1, len(hotels))
     row_h = min(170, (H - 330 - top) // n)
@@ -139,7 +142,8 @@ def overlay_country(country, hotels, accent):
         d.text((64, yy + 2), sub[:46], font=F(19, 600), fill=(90, 100, 115))
         pr = f"{h['price']:,}".replace(",", " ") + " ₽"
         d.text((W - 64 - d.textlength(pr, font=F(30, 800)), y + 10), pr, font=F(30, 800), fill=DARK)
-        d.text((W - 64 - d.textlength("на двоих", font=F(18, 600)), y + 48), "на двоих", font=F(18, 600), fill=(90, 100, 115))
+        label = h["price_note"].split(" (")[0]
+        d.text((W - 64 - d.textlength(label, font=F(18, 600)), y + 48), label, font=F(18, 600), fill=(90, 100, 115))
         y += row_h
     strip = "ВКЛЮЧЕНО: ПЕРЕЛЁТ + ОТЕЛЬ + ТРАНСФЕР + СТРАХОВКА"
     d.rounded_rectangle([36, bottom - 60, W - 36, bottom], radius=30, fill=accent)

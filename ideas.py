@@ -192,6 +192,9 @@ def parse_reel_script(text):
             if out["formats"][k]["shots"]:
                 out["shots"] = list(out["formats"][k]["shots"])
                 break
+    for k in ("title", "hook", "trigger", "onscreen", "voice", "caption", "hashtags"):
+        if isinstance(out.get(k), str):  # ИИ иногда пишет «\n» буквами
+            out[k] = out[k].replace("\\n", "\n").replace("\\t", " ").strip()
     return out
 
 

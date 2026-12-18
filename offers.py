@@ -10,7 +10,7 @@ import io
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PIL import Image
-from datetime import datetime
+from datetime import datetime, date
 from html import unescape
 
 log = logging.getLogger("offers")
@@ -53,7 +53,7 @@ def _month(date_str):
     d = re.search(r"(?<!\d)(\d{1,2})[.](\d{1,2})(?:[.](\d{2,4}))?", date_str)
     if d:
         day, mon = int(d.group(1)), int(d.group(2))
-        year = int(d.group(3)) if d.group(3) else (2027 if mon < datetime.now().month else 2026)
+        year = int(d.group(3)) if d.group(3) else (date.today().year + (mon < date.today().month))
         if year < 100:
             year += 2000
         try:
@@ -67,7 +67,7 @@ def _month(date_str):
     if not mon:
         return None
     try:
-        return datetime(2027 if mon < datetime.now().month else datetime.now().year,
+        return datetime(date.today().year + (mon < date.today().month),
                         mon, int(m.group(1))).date().isoformat()
     except ValueError:
         return None
@@ -118,7 +118,7 @@ def _relevant(o):
 
 def _norm(name, source, **kw):
     o = {"source": source, "country": "", "resort": "", "hotel": "", "stars": "",
-         "price": 0, "old_price": 0, "discount": 0, "nights": 0, "adults": 2,
+         "price": 0, "old_price": 0, "discount": 0, "nights": 0, "adults": 0,
          "kids": [], "meal": "", "date_from": "", "date_to": "", "url": "", "text": "",
          "photo": ""}
     o.update(kw)
@@ -170,6 +170,11 @@ def tourvisor_hot(limit=60):
             opts = g("options")
             nights_m = re.search(r"(\d+)\s*нч", opts)
             adults_m = re.search(r"(\d+)\s*взр", opts)
+            if not adults_m or re.search(r"реб[её]н|дет[ие]|за чел|на чел", opts, re.I):
+                continue
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            if params.get('s_adults', [adults_m[1]]) != [adults_m[1]] or params.get('s_child', ['0']) != ['0']:
+                continue
             meal = [x.strip() for x in opts.split(",") if x.strip()]
             meal = meal[2] if len(meal) > 2 else ""
             stars_m = re.match(r"(\d)\*", name)
@@ -179,7 +184,7 @@ def tourvisor_hot(limit=60):
                 resort=loc_parts[1] if len(loc_parts) > 1 else "",
                 hotel=re.sub(r"^\d\*?\s*", "", name), stars=(stars_m.group(1) if stars_m else ""),
                 price=price, old_price=old, discount=pct, nights=int(nights_m.group(1)) if nights_m else 0,
-                adults=int(adults_m.group(1)) if adults_m else 2, meal=meal,
+                adults=int(adults_m.group(1)), meal=meal,
                 date_from=_month(opts) or "", url=url, photo=photo, text=loc + " " + opts))
     # не отрезаем страны целиком: берём не больше limit предложений на страну
     per_country = {}
@@ -211,6 +216,8 @@ def sletat_hot():
         log.warning("sletat parse: %s", e)
         return out
     for t in tours:
+        if not t.get('adultsCount') or 'kidsAges' not in t or t.get('hotelsIsInStop') or t.get('fullPriceSuccessCalculate') is False:
+            continue
         kids = t.get("kidsAges") or []
         if isinstance(kids, str):
             kids = [int(x) for x in re.findall(r"\d+", kids)]
@@ -219,7 +226,7 @@ def sletat_hot():
             country=t.get("countryName") or "", resort=t.get("resortName") or "",
             hotel=t.get("hotelName") or "", stars=re.sub(r"\D", "", t.get("categoryName") or ""),
             price=int(t.get("newPrice") or 0), old_price=int(t.get("oldPrice") or 0),
-            nights=int(t.get("nights") or 0), adults=int(t.get("adultsCount") or 2),
+            nights=int(t.get("nights") or 0), adults=int(t["adultsCount"]),
             kids=list(kids), meal=t.get("mealName") or "",
             date_from=t.get("departFrom") or "", date_to=t.get("departTo") or "",
             url=t.get("hotelSitePath") or "", text=" ".join(
@@ -665,7 +672,8 @@ def collect(channels=None):
     for o in raw:
         if not _relevant(o):
             continue
-        key = (o["hotel"].lower(), o["country"].lower(), o["price"])
+        key = (o["hotel"].lower(), o["country"].lower(), o["price"],
+               o["date_from"], o["nights"], o["adults"], tuple(o["kids"]), o["meal"])
         if key in seen:
             continue
         seen.add(key)
@@ -731,7 +739,7 @@ PRIORITY_COUNTRIES = ["Вьетнам", "Таиланд", "Шри-Ланка", "
                       "ОАЭ", "Мальдивы", "Сейшелы", "Маврикий"]
 
 KIND_TITLES = {
-    "all": "все варианты",
+    "all": "на двоих",
     "couple": "на двоих",
     "solo": "на одного",
     "family": "с детьми (2 взрослых + ребёнок до 12)",
@@ -739,48 +747,61 @@ KIND_TITLES = {
 }
 
 
+PARTIES = {
+    'couple': (2, 0, 'на двоих'), 'solo': (1, 0, '1 взрослый'),
+    'family': (2, 1, '2 взр. + ребёнок'), 'momkid': (1, 1, 'мама + ребёнок'),
+}
+
+
+def matches_party(o, kind):
+    party = PARTIES.get('couple' if kind in (None, 'all') else kind)
+    kids = o.get('kids')
+    if not party or not isinstance(kids, list) or o.get('source') not in ('Tourvisor', 'Слетать.ру'):
+        return False
+    return (o.get('adults') == party[0] and len(kids) == party[1]
+            and all(str(age).isdigit() and 0 <= int(age) < 12 for age in kids)
+            and (o.get('price') or 0) > 0)
+
+
 def filter_offers(items, country=None, kind=None):
     if country and country not in ("all", "top10"):
         c = COUNTRY_ALIASES.get(country, country)
         items = [o for o in items if (o.get("country") or "") == c]
-    return items
+    return [o for o in items if matches_party(o, kind)]
+
+
+def new_year_tours(items, kind, today):
+    holiday = date(today.year, 12, 31)
+    result = []
+    for o in items:
+        try:
+            raw = str(o.get("date_from") or "")[:10]
+            start = datetime.strptime(raw, "%d.%m.%Y" if "." in raw else "%Y-%m-%d").date()
+            nights = int(o.get("nights") or 0)
+            if not (today <= start <= holiday and nights > (holiday - start).days):
+                continue
+            if not matches_party(o, kind):
+                continue
+        except (ValueError, TypeError):
+            continue
+        result.append(o)
+    return result
 
 
 def estimate(o, kind):
-    """Цена под запрос. base — стоимость тура на 2 взрослых.
-
-    Для одного / семьи точных цен в открытых лентах нет — даём оценку
-    по стандартной логике туроператоров (одноместное размещение дороже,
-    ребёнок дешевле взрослого) и помечаем как «≈ оценка».
-    """
-    adults = o.get("adults") or 2
-    kids = o.get("kids") or []
-    people = max(1, adults + len(kids))
-    base2 = round(o["price"] * 2 / people) if people != 2 else o["price"]
-
-    if kind == "solo":
-        total = round(base2 * 0.68)
-        label = "≈ оценка: 1 взрослый"
-        est = True
-    elif kind == "family":
-        total = round(base2 * 1.25)
-        label = "≈ оценка: 2 взр. + ребёнок до 12"
-        est = True
-    elif kind == "momkid":
-        total = round(base2 * 0.8)
-        label = "≈ оценка: мама + ребёнок до 12"
-        est = True
-    else:
-        total = base2
-        label = "на двоих"
-        est = False
-    return {"total": total, "per_person": round(total / (2 if kind in ("family", "couple", "all", None) else 1)),
-            "label": label, "estimate": est}
+    """Только полная цена источника для запрошенного состава."""
+    if not matches_party(o, kind):
+        raise ValueError('Нет цены на этот состав туристов')
+    adults, children, label = PARTIES['couple' if kind in (None, 'all') else kind]
+    if children:
+        label += f" (возраст: {o['kids'][0]} г.)"
+    return {'total': o['price'], 'label': label, 'estimate': False,
+            'per_person': round(o['price'] / (adults + children))}
 
 
 def best_for(items, kind=None, n=5):
     scored = []
-    for o in items:
+    for o in filter_offers(items, kind=kind):
         e = estimate(o, kind)
         scored.append((e["per_person"] or 10 ** 9, o, e))
     scored.sort(key=lambda x: x[0])
