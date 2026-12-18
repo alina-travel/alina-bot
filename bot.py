@@ -123,7 +123,7 @@ def _ai_one(model, messages, temperature, timeout):
     """Один запрос к модели. Возвращает текст или бросает исключение."""
     payload = json.dumps({
         "model": model, "messages": messages,
-        "temperature": temperature, "max_tokens": 1500,
+        "temperature": temperature, "max_tokens": 2500,
     }).encode("utf-8")
     req = urllib.request.Request(
         OPENROUTER_URL, data=payload,
@@ -155,54 +155,58 @@ def _ai_one(model, messages, temperature, timeout):
     return text
 
 
-AI_ROUNDS = 3       # сколько раз переспрашиваем ИИ (каждый раз — другие модели)
-AI_ROUND_TIMEOUT = 40
-
-
-def _openrouter_round(models, messages, temperature, timeout):
-    """Спрашиваем несколько моделей одновременно — отвечает самая быстрая."""
-    ex = ThreadPoolExecutor(max_workers=len(models))
-    try:
-        futs = {ex.submit(_ai_one, m, messages, temperature, timeout): m for m in models}
-        last = "нет ответа"
-        try:
-            for fut in as_completed(futs, timeout=timeout):
-                model = futs[fut]
-                try:
-                    text = fut.result()
-                except Exception as e:
-                    log.warning("AI %s: %s", model, e)
-                    last = str(e)
-                    continue
-                log.info("AI ok: %s", model)
-                return text
-        except FTimeout:
-            last = "ИИ не ответил за %d с" % timeout
-        raise RuntimeError(last)
-    finally:
-        ex.shutdown(wait=False)
+AI_ROUNDS = 3        # сколько групп моделей подключаем по очереди
+AI_ROUND_TIMEOUT = 30  # через сколько секунд молчания добавляем следующую группу
+AI_TOTAL_TIMEOUT = 150  # дольше не ждём совсем
 
 
 def _openrouter(messages, temperature=0.85, rounds=AI_ROUNDS):
-    """Несколько попыток: если первая группа моделей молчит — спрашиваем следующую."""
+    """Модели «соревнуются»: если первая группа молчит, подключаем следующую,
+    но медленные ответы первых НЕ выбрасываем — берём самый первый готовый."""
     if not OPENROUTER_KEY:
         raise RuntimeError("в Railway не задан OPENROUTER_API_KEY")
     models = ai_model_list()
     if not models:
         raise RuntimeError("нет доступных моделей")
-    last = "нет ответа"
+    k = 4
+    groups = []
     for r in range(max(1, rounds)):
-        k = 4
-        group = [models[(r * k + i) % len(models)] for i in range(min(k, len(models)))]
-        group = list(dict.fromkeys(group))
-        try:
-            return _openrouter_round(group, messages, temperature, AI_ROUND_TIMEOUT)
-        except Exception as e:
-            last = str(e)
-            log.warning("AI попытка %d/%d не удалась: %s", r + 1, rounds, last)
-            if r + 1 < rounds:
-                time.sleep(1.5)
-    raise RuntimeError(last)
+        g = [m for m in models[r * k:(r + 1) * k]]
+        if r and not g:  # моделей мало — переспрашиваем те же ещё раз
+            g = models[:k]
+        groups.append(g)
+    ex = ThreadPoolExecutor(max_workers=sum(len(g) for g in groups))
+    futs = {}
+    last = "нет ответа"
+    start = time.time()
+    try:
+        for r, g in enumerate(groups):
+            for m in g:
+                futs[ex.submit(_ai_one, m, messages, temperature, AI_TOTAL_TIMEOUT)] = m
+            is_last = r == len(groups) - 1
+            wait_until = start + (AI_TOTAL_TIMEOUT if is_last else AI_ROUND_TIMEOUT * (r + 1))
+            while True:
+                pending = [f for f in futs if not f.done()]
+                done = [f for f in futs if f.done() and not getattr(f, "_seen", False)]
+                for f in done:
+                    f._seen = True
+                    try:
+                        text = f.result()
+                    except Exception as e:
+                        log.warning("AI %s: %s", futs[f], e)
+                        last = str(e)
+                        continue
+                    log.info("AI ok: %s за %d с", futs[f], time.time() - start)
+                    return text
+                if not pending or time.time() >= wait_until:
+                    break  # все упали или пора звать следующую группу
+                time.sleep(0.3)
+            log.warning("AI: группа %d/%d молчит (%d с), подключаю следующую",
+                        r + 1, len(groups), time.time() - start)
+        raise RuntimeError(last if last != "нет ответа" else
+                           "ИИ не ответил за %d с" % AI_TOTAL_TIMEOUT)
+    finally:
+        ex.shutdown(wait=False)
 
 
 async def ai(messages, temperature=0.85, rounds=AI_ROUNDS):
@@ -1834,7 +1838,7 @@ async def make_digest(kind="all", country="all", topic=""):
     try:
         text = await asyncio.wait_for(ai([{"role": "system", "content": sys_prompt},
                                           {"role": "user", "content": user_prompt}],
-                                         temperature=0.7), timeout=AI_ROUND_TIMEOUT * AI_ROUNDS + 10)
+                                         temperature=0.7), timeout=AI_TOTAL_TIMEOUT + 10)
         text = fix_links(text)
     except Exception as e:
         log.warning("digest ai error: %s", e)
