@@ -155,19 +155,18 @@ def _ai_one(model, messages, temperature, timeout):
     return text
 
 
-def _openrouter(messages, temperature=0.85):
+AI_ROUNDS = 3       # сколько раз переспрашиваем ИИ (каждый раз — другие модели)
+AI_ROUND_TIMEOUT = 40
+
+
+def _openrouter_round(models, messages, temperature, timeout):
     """Спрашиваем несколько моделей одновременно — отвечает самая быстрая."""
-    if not OPENROUTER_KEY:
-        raise RuntimeError("в Railway не задан OPENROUTER_API_KEY")
-    models = ai_model_list()[:4]
-    if not models:
-        raise RuntimeError("нет доступных моделей")
     ex = ThreadPoolExecutor(max_workers=len(models))
     try:
-        futs = {ex.submit(_ai_one, m, messages, temperature, AI_TIMEOUT): m for m in models}
+        futs = {ex.submit(_ai_one, m, messages, temperature, timeout): m for m in models}
         last = "нет ответа"
         try:
-            for fut in as_completed(futs, timeout=AI_TIMEOUT):
+            for fut in as_completed(futs, timeout=timeout):
                 model = futs[fut]
                 try:
                     text = fut.result()
@@ -178,14 +177,36 @@ def _openrouter(messages, temperature=0.85):
                 log.info("AI ok: %s", model)
                 return text
         except FTimeout:
-            last = "ИИ не ответил за %d с" % AI_TIMEOUT
+            last = "ИИ не ответил за %d с" % timeout
         raise RuntimeError(last)
     finally:
         ex.shutdown(wait=False)
 
 
-async def ai(messages, temperature=0.85):
-    return await asyncio.to_thread(_openrouter, messages, temperature)
+def _openrouter(messages, temperature=0.85, rounds=AI_ROUNDS):
+    """Несколько попыток: если первая группа моделей молчит — спрашиваем следующую."""
+    if not OPENROUTER_KEY:
+        raise RuntimeError("в Railway не задан OPENROUTER_API_KEY")
+    models = ai_model_list()
+    if not models:
+        raise RuntimeError("нет доступных моделей")
+    last = "нет ответа"
+    for r in range(max(1, rounds)):
+        k = 4
+        group = [models[(r * k + i) % len(models)] for i in range(min(k, len(models)))]
+        group = list(dict.fromkeys(group))
+        try:
+            return _openrouter_round(group, messages, temperature, AI_ROUND_TIMEOUT)
+        except Exception as e:
+            last = str(e)
+            log.warning("AI попытка %d/%d не удалась: %s", r + 1, rounds, last)
+            if r + 1 < rounds:
+                time.sleep(1.5)
+    raise RuntimeError(last)
+
+
+async def ai(messages, temperature=0.85, rounds=AI_ROUNDS):
+    return await asyncio.to_thread(_openrouter, messages, temperature, rounds)
 
 def fix_links(text):
     if not AVIASALES_MARKER:
@@ -939,7 +960,17 @@ async def _send_reel_script(update, context, theme, facts="", duration=18, prev=
     except Exception as e:
         log.warning("reel script ai: %s", e)
     if not d or not (d.get("title") or d.get("hook") or d.get("shots")):
+        if not facts:
+            # без фактов тура шаблон будет не по теме — лучше повторить запрос
+            await _ai_failed(context, chat_id, "reel", theme=theme, facts=facts,
+                             duration=duration, prev=prev)
+            return
         d = ideas.reel_script_fallback(theme, None)
+    if _is_kids(theme):
+        for k in ("voice", "caption", "trigger"):
+            if isinstance(d.get(k), str):
+                d[k] = ideas.kids_safe(d[k])
+    ct.pop("retry", None)
     html = ideas.format_reel_script(d, duration)
     plain = re.sub(r"<[^>]+>", "", html)
     ct["kind"] = "reel"
@@ -1045,44 +1076,6 @@ async def _post_pick(update, context, text):
         "Напиши номер идеи из списка (например 2) — сделаю готовый пост. "
         "Или свою тему — например «Турция в мае с детьми».", reply_markup=CONTENT_KB)
 
-async def ct_generate(update, context, topic, mode="new", prev=None):
-    await _typing(context, update.effective_chat.id)
-    msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
-    if mode == "more":
-        user = (f"Тема поста: {topic}\n\nСделай ДРУГОЙ вариант: другой заголовок-крючок, "
-                f"другая подача. Прошлый не повторяй.")
-        if prev:
-            user += f"\n\nПрошлый вариант (не копируй):\n{prev[:2500]}"
-        temp = 0.95
-    elif mode == "short":
-        user = (f"Тема поста: {topic}\n\nВот прошлый текст:\n{prev}\n\n"
-                f"Сократи: Instagram до 450–550 знаков, Telegram до 250–350 знаков. "
-                f"Крючок оставь, смысл не теряй. Формат тот же.")
-        temp = 0.6
-    else:
-        user = f"Тема поста: {topic}"
-        temp = 0.85
-    msgs.append({"role": "user", "content": user})
-    try:
-        text = await ai(msgs, temp)
-    except Exception as e:
-        log.warning("content ai error: %s", e)
-        text = ideas.post_fallback(topic)
-        ct = _ct_state(context)
-        ct["kind"] = "post"
-        ct["topic"] = topic
-        ct["text"] = text
-        await update.message.reply_text(
-            "⚠️ ИИ не ответил — держи готовую заготовку, её можно сразу сохранить:\n\n"
-            + text[:3800], reply_markup=CONTENT_POST_KB)
-        return
-    text = _strip_aviasales(fix_links(text))
-    ct = _ct_state(context)
-    ct["kind"] = "post"
-    ct["topic"] = topic
-    ct["text"] = text
-    await update.message.reply_text(text[:4000], reply_markup=CONTENT_POST_KB)
-
 async def ct_more(update, context):
     ct = context.user_data.get("ct") or {}
     if ct.get("kind") == "reel" and ct.get("topic"):
@@ -1184,10 +1177,15 @@ async def _make_info_carousel(context, chat_id, topic, news=None, slides=4):
         except Exception as e:
             log.warning("carousel ai: %s", e)
             data = None
+            fb = ideas.carousel_fallback(topic) or None
+            if not fb or fb.get("kicker") == "ГИД":
+                return "noai"  # общая заготовка не по теме — даём кнопку повтора
         if not data or len(data.get("slides") or []) < 2 or ideas.carousel_is_generic(data):
             fb = ideas.carousel_fallback(topic) or None
             if fb:
                 data = fb
+        if data and _is_kids(topic):
+            data = ideas.carousel_kids_safe(data)
     if not data or not data.get("slides"):
         return False
     title = (data.get("title") or topic or "Карусель").strip()[:60]
@@ -1220,6 +1218,154 @@ async def _make_info_carousel(context, chat_id, topic, news=None, slides=4):
         pass
     return ok
 
+def _retry_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Попробовать снова",
+                                                       callback_data="retry|go")]])
+
+
+async def _ai_failed(context, chat_id, kind, **args):
+    """ИИ молчит после всех попыток: шаблон не шлём, даём кнопку повтора."""
+    ct = _ct_state(context)
+    ct["retry"] = {"kind": kind, **args}
+    await context.bot.send_message(
+        chat_id,
+        "😔 ИИ сейчас не ответил — спросила несколько раз, все модели молчат.\n"
+        "Шаблон не по теме присылать не буду. Нажми «🔄 Попробовать снова» через минуту.",
+        reply_markup=_retry_kb())
+
+
+_KIDS_WORDS = ("дет", "ребён", "ребен", "малыш", "семь", "школьник", "мама +")
+
+
+def _is_kids(*texts):
+    t = " ".join(str(x or "") for x in texts).lower()
+    return any(k in t for k in _KIDS_WORDS)
+
+
+def _post_all_text(p):
+    return "\n\n".join(ideas.format_post(p))
+
+
+async def _send_post_pics(context, chat_id, shift=0):
+    """Картинки к посту: обложка (для ТГ и поста Instagram) + слайды карусели."""
+    ct = _ct_state(context)
+    p = ct.get("post")
+    if not p:
+        return False
+    data = ideas.post_carousel_data(p, ct.get("topic") or "")
+    if _is_kids(ct.get("topic"), data):
+        data = ideas.carousel_kids_safe(data)
+    if not data.get("slides"):
+        return False
+    await _typing(context, chat_id, ChatAction.UPLOAD_PHOTO)
+    title = data["title"] or "Разбор"
+    out_dir = f"/tmp/post_{chat_id}_{int(time.time())}"
+    palettes = list(carousel.ACCENTS.keys()) or ["yellow"]
+    try:
+        paths = await asyncio.to_thread(
+            carousel.render_info_carousel, title, "", data["slides"], out_dir,
+            palette=palettes[(len(title) + shift) % len(palettes)], kicker=data["kicker"],
+            cta=data["cta"], cta_head=data["cta_head"], cta_bullets=data["cta_bullets"],
+            shift=shift)
+    except Exception as e:
+        log.warning("post pics render: %s", e)
+        return False
+    ok = await _send_photos(context, chat_id, paths or [],
+                            "🖼 1-я картинка — обложка для Telegram и поста Instagram, "
+                            "все вместе — карусель")
+    for x in paths or []:
+        try:
+            os.remove(x)
+        except Exception:
+            pass
+    try:
+        os.rmdir(out_dir)
+    except Exception:
+        pass
+    if ok:
+        await context.bot.send_message(
+            chat_id, "Не нравятся фоны или цвет? Жми 👇",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                "🖼 Другие картинки", callback_data="pics|post")]]))
+    return ok
+
+
+async def ct_generate(update, context, topic, mode="new", prev=None):
+    chat_id = update.effective_chat.id
+    await _typing(context, chat_id)
+    msgs = ideas.post_messages(topic, mode, prev or "")
+    msgs[0]["content"] += ("\n\nСсылки на билеты, туры и Авиасейлс НЕ вставляй."
+                           + (("\n\nПримеры постов Алины — подражай ритму и тону:\n"
+                               + STYLE_EXAMPLES.strip()) if STYLE_EXAMPLES.strip() else ""))
+    p = None
+    for attempt in range(2):  # ИИ ответил не по формату — переспрашиваем ещё раз
+        try:
+            txt = await ai(msgs, 0.95 if mode == "more" else (0.6 if mode == "short" else 0.85))
+        except Exception as e:
+            log.warning("content ai error: %s", e)
+            break
+        p = ideas.parse_post(_strip_aviasales(fix_links(txt)))
+        if ideas.post_is_ok(p):
+            break
+        p = None
+    if not p:
+        await _ai_failed(context, chat_id, "post", topic=topic, mode=mode, prev=prev or "")
+        return
+    if _is_kids(topic, p.get("tg"), p.get("ig")):
+        for k in ("tg", "ig", "carousel_caption"):
+            p[k] = ideas.kids_safe(p.get(k) or "")
+        for sl in p.get("slides") or []:
+            sl["items"] = [ideas.kids_safe(x) for x in sl["items"]]
+    ct = _ct_state(context)
+    ct.update(kind="post", topic=topic, text=_post_all_text(p), post=p, pic_shift=0,
+              wait=False)
+    ct.pop("retry", None)
+    parts = ideas.format_post(p)
+    for i, msg in enumerate(parts):
+        for chunk in _split_for_tg(msg):
+            await context.bot.send_message(
+                chat_id, chunk[:4000],
+                reply_markup=CONTENT_POST_KB if i == len(parts) - 1 else None)
+    await _send_post_pics(context, chat_id, 0)
+
+
+async def pics_cb(update, context):
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    ct = _ct_state(context)
+    if not ct.get("post"):
+        await q.answer("Сначала сделай пост — «✍️ Пост по теме».", show_alert=True)
+        return
+    await q.answer("Рисую другие картинки…")
+    ct["pic_shift"] = (ct.get("pic_shift") or 0) + 1
+    ok = await _send_post_pics(context, q.message.chat_id, ct["pic_shift"])
+    if not ok:
+        await context.bot.send_message(q.message.chat_id,
+                                       "😔 Не получилось нарисовать — нажми ещё раз.")
+
+
+async def retry_cb(update, context):
+    q = update.callback_query
+    if not is_admin(update):
+        await q.answer("Это личный бот. Доступа нет.", show_alert=True)
+        return
+    r = _ct_state(context).get("retry")
+    if not r:
+        await q.answer("Нечего повторять — дай тему заново.", show_alert=True)
+        return
+    await q.answer("Пробую ещё раз…")
+    chat_id = q.message.chat_id
+    if r["kind"] == "post":
+        await ct_generate(update, context, r["topic"], r.get("mode") or "new", r.get("prev"))
+    elif r["kind"] == "reel":
+        await _send_reel_script(update, context, r["theme"], r.get("facts") or "",
+                                r.get("duration") or 18, r.get("prev") or "")
+    elif r["kind"] == "carousel":
+        await _carousel_and_reply(context, chat_id, r["topic"])
+
+
 async def ct_carousel_prompt(update, context):
     ct = _ct_state(context)
     ct["wait"] = "carousel"
@@ -1229,21 +1375,27 @@ async def ct_carousel_prompt(update, context):
         "или «Куда поехать в мае с детьми».\n"
         "Или выбери готовую 👇", parse_mode="HTML", reply_markup=_carousel_topic_kb())
 
+async def _carousel_and_reply(context, chat_id, topic):
+    ok = await _make_info_carousel(context, chat_id, topic)
+    if ok == "noai":
+        await _ai_failed(context, chat_id, "carousel", topic=topic)
+    elif ok:
+        _ct_state(context).pop("retry", None)
+        await context.bot.send_message(
+            chat_id,
+            f"🖼 Карусель «{topic[:60]}» готова ✅ Сохрани фото и выложи в Instagram.\n"
+            "Следующая тема — просто напиши её текстом.", reply_markup=CONTENT_KB)
+    else:
+        await context.bot.send_message(
+            chat_id, "😔 Не получилось нарисовать карусель. Попробуй другую формулировку.",
+            reply_markup=CONTENT_KB)
+
+
 async def ct_carousel_go(update, context, topic):
     chat_id = update.effective_chat.id
     ct = _ct_state(context)
     ct["wait"] = False
-    ok = await _make_info_carousel(context, chat_id, topic)
-    if ok:
-        await update.message.reply_text(
-            "🖼 Готово ✅ Сохрани фото и выложи в Instagram.\n"
-            "Ещё карусель — напиши тему текстом или жми «🖼 Инфо-карусель».",
-            reply_markup=CONTENT_KB)
-    else:
-        await update.message.reply_text(
-            "😔 Не получилось нарисовать карусель по этой теме. "
-            "Попробуй другую формулировку или «Стамбул: куда сходить».",
-            reply_markup=CONTENT_KB)
+    await _carousel_and_reply(context, chat_id, topic)
 
 async def ct_carousel_topic_cb(update, context):
     q = update.callback_query
@@ -1257,16 +1409,7 @@ async def ct_carousel_topic_cb(update, context):
     topic = CAROUSEL_TOPICS[i % len(CAROUSEL_TOPICS)]
     await q.answer("Рисую карусель…")
     _ct_state(context)["wait"] = False
-    ok = await _make_info_carousel(context, q.message.chat_id, topic)
-    if ok:
-        await context.bot.send_message(
-            q.message.chat_id,
-            f"🖼 Карусель «{topic}» готова ✅\n"
-            "Следующая тема — просто напиши её текстом.", reply_markup=CONTENT_KB)
-    else:
-        await context.bot.send_message(
-            q.message.chat_id, "😔 Не получилось нарисовать карусель. Попробуй ещё раз.",
-            reply_markup=CONTENT_KB)
+    await _carousel_and_reply(context, q.message.chat_id, topic)
 
 # ── новости туризма ─────────────────────────────────────────
 
@@ -1691,7 +1834,7 @@ async def make_digest(kind="all", country="all", topic=""):
     try:
         text = await asyncio.wait_for(ai([{"role": "system", "content": sys_prompt},
                                           {"role": "user", "content": user_prompt}],
-                                         temperature=0.7), timeout=AI_TIMEOUT + 5)
+                                         temperature=0.7), timeout=AI_ROUND_TIMEOUT * AI_ROUNDS + 10)
         text = fix_links(text)
     except Exception as e:
         log.warning("digest ai error: %s", e)
@@ -1714,6 +1857,8 @@ async def make_digest(kind="all", country="all", topic=""):
             g["photo"] = meta["photos"][i % len(meta["photos"])]
             g["photo_hd"] = meta["photos_hd"][i % len(meta["photos_hd"])]
     text = _strip_aviasales(text)
+    if _is_kids(kind, topic):
+        text = ideas.kids_safe(text)
     return text, sources_info, photos, meta
 
 
@@ -2469,6 +2614,8 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"^(?:📋\s*)?Сохранённые$"), content_list))
     app.add_handler(CallbackQueryHandler(ct_ideas_kind_cb, pattern=r"^cti\|"))
     app.add_handler(CallbackQueryHandler(ct_carousel_topic_cb, pattern=r"^ctc\|"))
+    app.add_handler(CallbackQueryHandler(retry_cb, pattern=r"^retry\|"))
+    app.add_handler(CallbackQueryHandler(pics_cb, pattern=r"^pics\|"))
     app.add_handler(MessageHandler(filters.Regex(CANCEL_RE), cancel_plain))
     app.add_handler(MessageHandler(filters.Regex(NAV_RE), menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ct_input))

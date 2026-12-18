@@ -11,12 +11,12 @@ import ideas
 
 SRC = open(_os.path.join(ROOT, "bot.py"), encoding="utf-8").read()
 TREE = ast.parse(SRC)
-NAMES = {"digest_part_cb", "_digest_reel_brief", "_send_reel_script", "_reel_plain",
+NAMES = {"digest_part_cb", "_digest_reel_brief", "_send_reel_script", "_reel_plain", "_is_kids", "_ai_failed", "_retry_kb",
          "_ct_state", "_split_parts", "_part_header_re", "_header_tail", "_part_fallback"}
 nodes = [n for n in TREE.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
          and n.name in NAMES]
 nodes += [n for n in TREE.body if isinstance(n, ast.Assign)
-          and any(getattr(t, "id", "") in ("_PART_KW", "_PART_TITLES") for t in n.targets)]
+          and any(getattr(t, "id", "") in ("_PART_KW", "_PART_TITLES", "_KIDS_WORDS") for t in n.targets)]
 
 SENT = []
 ROW = {}
@@ -64,7 +64,8 @@ async def _noop(*a, **kw):
     pass
 
 
-NS = {"re": re, "Update": object, "ideas": ideas, "json": json, "ai": fake_ai, "is_admin": lambda u: True,
+NS = {"InlineKeyboardMarkup": lambda rows: rows, "InlineKeyboardButton": lambda *a, **k: a,
+      "re": re, "Update": object, "ideas": ideas, "json": json, "ai": fake_ai, "is_admin": lambda u: True,
       "db": lambda: FakeCon(), "CONTENT_POST_KB": "KB", "_typing": _noop,
       "_split_for_tg": lambda t: [t],
       "log": type("L", (), {"warning": staticmethod(lambda *a: None),

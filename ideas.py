@@ -27,6 +27,12 @@ VOICE = """Ты — контент-помощник Алины, турагент
 нельзя: актёры, дети, реквизит, съёмки в отеле и на пляже, замки из песка, мама с чаем на берегу, поездки на локацию, «сними, как ты идёшь по набережной».
 Факты не выдумывай: если цены/дат нет — пиши без них или «цена по запросу»."""
 
+# Отели с детьми: только то, что турагент реально может проверить
+KIDS_RULE = """Если речь про отдых или отель с детьми — пиши ТОЛЬКО о том, что турагент может проверить по описанию отеля и у туроператора: вход в море (песок, пологий, понтон, рифы), тип питания (всё включено или нет), детские бассейны и для какого возраста, детский клуб и с какого возраста, анимация, няня (есть ли, платно ли), тень и зонтики на пляже и у бассейна.
+Детское меню и расположение/вид номера НЕ обещай — пиши «уточню у туроператора». Не выдумывай горки, подогрев бассейнов, русскую анимацию и прочее, чего нет в фактах."""
+
+VOICE = VOICE + "\n\n" + KIDS_RULE
+
 
 def _clean(text):
     """Убираем markdown-звёздочки, решётки и нумерацию заголовков."""
@@ -46,21 +52,43 @@ REEL_LABELS = [
     ("trigger", r"триггер"),
     ("shot", r"кадр"),
     ("onscreen", r"текст\s+на\s+экране"),
-    ("voice", r"(?:что\s+сказать|голос|озвучка)"),
-    ("caption", r"подпись"),
+    ("voice", r"(?:что\s+сказать|голос|озвучка|текст\s+озвучки)"),
+    ("caption", r"подпись|описание"),
     ("hashtags", r"хэштеги|хештеги"),
 ]
 
 _LABEL_RE = re.compile(
     r"^\s*(?:[🔹•\-–—]|\d+\.)?\s*"
-    r"(?P<key>заголовок|хук|триггер|кадр\s*\d*|текст\s+на\s+экране|"
-    r"что\s+сказать|голос|озвучка|подпись|хэштеги|хештеги)"
+    r"(?P<key>заголовок|хук|триггер|кадр\s*\d*|текст\s+на\s+экране|текст\s+озвучки|"
+    r"готовый\s+текст(?:\s+озвучки)?|"
+    r"что\s+сказать|голос|озвучка|подпись|описание|хэштеги|хештеги)"
     r"\s*(?:\((?P<dur>[^)]*)\))?\s*[:—\-]\s*(?P<val>.*)$",
     re.IGNORECASE)
 
+# Три формата съёмки: ключ, название, как распознать в ответе ИИ
+REEL_FORMATS = [
+    ("face", "🙋‍♀️ Вариант 1 — я в кадре", r"я\s+в\s+кадре|говорящая\s+голова"),
+    ("voice", "🎙 Вариант 2 — моя озвучка", r"моя\s+озвучка|озвучка\s+за\s+кадром|только\s+голос"),
+    ("faceless", "🔇 Вариант 3 — без лица и голоса", r"без\s+лица"),
+]
+
+_FORMAT_RE = re.compile(
+    r"^\s*(?:[#🔹•\-–—]+|\d+[.)])?\s*(?:вариант|формат)\s*\d*\s*[:—\-.]*\s*[«\"]?"
+    r"(?P<name>" + "|".join(p for _, _, p in REEL_FORMATS) + r")",
+    re.IGNORECASE)
+
+
+def _format_key(name):
+    for key, _, pat in REEL_FORMATS:
+        if re.match(pat, name, re.IGNORECASE):
+            return key
+    return None
+
 
 def reel_script_messages(theme, facts="", duration=18):
-    user = ["Сделай сценарий Reels на 15–25 секунд, который Алина запишет сама за 5 минут."]
+    user = ["Сделай сценарий Reels на 15–25 секунд, который Алина снимет на телефон за 5 минут. "
+            "Дай ТРИ варианта съёмки одного ролика: «я в кадре», «моя озвучка» (лица нет, "
+            "только её голос за кадром) и «без лица и голоса» (только текст на экране и музыка)."]
     if theme:
         user.append(f"Тема / тур: {theme}")
     if facts:
@@ -68,79 +96,105 @@ def reel_script_messages(theme, facts="", duration=18):
     user.append(
         "Структура ответа строго по блокам, каждый блок с новой строки, без markdown:\n"
         "ЗАГОЛОВОК: короткое название ролика (как в шапке)\n"
-        "ХУК (0–3 с): первая фраза, которая останавливает скролл\n"
-        "ТРИГГЕР: боль/эмоция/инсайт, из-за которого досмотрят до конца\n"
-        "КАДР 1 (0–3 с): что в кадре и что говоришь\n"
-        "КАДР 2 (3–8 с): ...\n"
-        "КАДР 3 (8–14 с): ...\n"
-        "КАДР 4 (14–18 с): ...\n"
-        "ТЕКСТ НА ЭКРАНЕ: 2–3 короткие надписи (через |)\n"
-        "ЧТО СКАЗАТЬ: полный текст озвучки связно, 30–50 слов\n"
-        "ПОДПИСЬ: подпись под ролик 250–400 знаков с призывом написать в личку\n"
+        "ХУК (0–3 с): первая фраза-триггер, которая останавливает скролл: цена, боль, "
+        "неожиданный факт или вопрос. Не «привет, я Алина»\n"
+        "ТРИГГЕР: боль/эмоция/выгода, из-за которой досмотрят до конца\n"
+        "ГОТОВЫЙ ТЕКСТ ОЗВУЧКИ: полный текст, который Алина читает слово в слово, "
+        "40–60 слов, начинается с хука, заканчивается призывом\n"
+        "ТЕКСТ НА ЭКРАНЕ: 3–4 короткие надписи по 2–5 слов (через |)\n"
+        "ВАРИАНТ 1 — Я В КАДРЕ\n"
+        "КАДР 1 (0–3 с): что в кадре (селфи, лицо крупно) и что говорит\n"
+        "КАДР 2 (3–8 с): ...\nКАДР 3 (8–14 с): ...\nКАДР 4 (14–18 с): ...\n"
+        "ВАРИАНТ 2 — МОЯ ОЗВУЧКА\n"
+        "КАДР 1 (0–3 с): что на экране (запись экрана телефона, фото отеля из подборки, "
+        "карточка тура) под её голос\nКАДР 2 ... КАДР 4\n"
+        "ВАРИАНТ 3 — БЕЗ ЛИЦА И ГОЛОСА\n"
+        "КАДР 1 (0–3 с): что на экране + крупная надпись на этом кадре\nКАДР 2 ... КАДР 4\n"
+        "ОПИСАНИЕ: подпись под ролик 300–500 знаков: польза + понятный призыв "
+        "(например «напиши в личку направление и даты — пришлю 3 варианта»)\n"
         "ХЭШТЕГИ: 6–10 хэштегов через пробел\n"
-        "Кадры — только перечисленные выше простые форматы. Никаких актёров, детей, реквизита, "
-        "съёмок в отеле и на пляже.")
+        "Снимать можно только: селфи-видео, запись экрана, фото и видео отеля из подборки. "
+        "Никаких актёров, детей в кадре, реквизита, бокалов, съёмок в отеле и на пляже, "
+        "замков из песка и постановок.")
     return [{"role": "system", "content": VOICE},
             {"role": "user", "content": "\n".join(user)}]
 
 
+def _label_key(key):
+    key = key.lower()
+    if key.startswith("кадр"):
+        return "shot"
+    if key.startswith("заголов"):
+        return "title"
+    if key.startswith("хук"):
+        return "hook"
+    if key.startswith("триггер"):
+        return "trigger"
+    if key.startswith(("подпис", "описан")):
+        return "caption"
+    if re.match(r"текст\s+на", key):
+        return "onscreen"
+    if key.startswith(("хэшт", "хешт")):
+        return "hashtags"
+    return "voice"
+
+
 def parse_reel_script(text):
-    """Разбирает ответ ИИ в словарь: title, hook, trigger, shots[{dur, text}], ..."""
+    """Разбирает ответ ИИ: title, hook, trigger, shots, onscreen, voice, caption,
+    hashtags и formats{face|voice|faceless: {shots, onscreen}}."""
     out = {"title": "", "hook": "", "trigger": "", "shots": [], "onscreen": "",
-           "voice": "", "caption": "", "hashtags": ""}
-    cur = None
-    buf = {}
+           "voice": "", "caption": "", "hashtags": "",
+           "formats": {k: {"shots": [], "onscreen": ""} for k, _, _ in REEL_FORMATS}}
+    state = {"fmt": None, "buf": None}
 
     def flush():
-        nonlocal cur, buf
-        if cur is None:
+        buf = state["buf"]
+        state["buf"] = None
+        if not buf:
             return
-        val = " ".join(x.strip() for x in buf.get("lines", []) if x and x.strip()).strip()
-        key = buf.get("key")
+        val = " ".join(x.strip() for x in buf["lines"] if x and x.strip()).strip()
         if not val:
             return
+        key, f = buf["key"], buf["fmt"]
         if key == "shot":
-            out["shots"].append({"dur": buf.get("dur", ""), "text": val})
-        elif key in out:
+            shot = {"dur": buf["dur"], "text": val}
+            (out["formats"][f]["shots"] if f else out["shots"]).append(shot)
+        elif key == "onscreen" and f:
+            out["formats"][f]["onscreen"] = val
+        else:
             out[key] = val
-        cur = None
-        buf = {}
 
     for raw in _clean(text).splitlines():
         line = raw.rstrip()
         if not line.strip():
             continue
+        fm = _FORMAT_RE.match(line)
+        if fm:
+            flush()
+            state["fmt"] = _format_key(fm.group("name"))
+            continue
         m = _LABEL_RE.match(line)
         if m:
             flush()
-            key = m.group("key").lower()
-            if key.startswith("кадр"):
-                key = "shot"
-            elif key.startswith("заголов"):
-                key = "title"
-            elif key.startswith("хук"):
-                key = "hook"
-            elif key.startswith("триггер"):
-                key = "trigger"
-            elif key.startswith("подпис"):
-                key = "caption"
-            elif key.startswith("текст"):
-                key = "onscreen"
-            elif key in ("голос", "озвучка") or key.startswith("что"):
-                key = "voice"
-            elif key.startswith(("хэшт", "хешт")):
-                key = "hashtags"
-            cur = key
-            buf = {"key": key, "dur": (m.group("dur") or "").strip(),
-                   "lines": [m.group("val") or ""]}
-        elif cur is not None:
-            buf["lines"].append(line)
+            key = _label_key(m.group("key"))
+            if key not in ("shot", "onscreen"):
+                state["fmt"] = None  # общие блоки — уже вне варианта
+            state["buf"] = {"key": key, "fmt": state["fmt"] if key in ("shot", "onscreen") else None,
+                            "dur": (m.group("dur") or "").strip(),
+                            "lines": [m.group("val") or ""]}
+        elif state["buf"] is not None:
+            state["buf"]["lines"].append(line)
     flush()
+    if not out["shots"]:
+        for k, _, _ in REEL_FORMATS:
+            if out["formats"][k]["shots"]:
+                out["shots"] = list(out["formats"][k]["shots"])
+                break
     return out
 
 
 def reel_script_fallback(theme="", facts=None):
-    """Сценарий-заглушка — если ИИ не ответил. Всё снимается на телефон за 5 минут."""
+    """Сценарий-заглушка — если ИИ не ответил. Три формата, всё снимается на телефон."""
     f = facts or {}
     loc = (f.get("loc") or theme or "море").strip()
     hotel = (f.get("hotel") or "").strip()
@@ -150,56 +204,95 @@ def reel_script_fallback(theme="", facts=None):
     short = f"{hotel}, {loc}" if hotel else loc
     price_ph = price or "цена по запросу"
     cooked = " · ".join(x for x in (f"{short}", nights, meal, price_ph) if x)
+    hook = (f"{loc} за {price} — и это с перелётом." if price
+            else f"Почему {loc} у всех стоит по-разному — и как не переплатить.")
+    voice = (f"{hook} {short}{', ' + nights if nights else ''}"
+             f"{', ' + meal if meal else ''}. В цене перелёт, отель, трансфер и страховка, "
+             f"багаж — по тарифу. Такие цены держатся день-два, потом растут. "
+             f"Напиши мне в личку направление и даты — пришлю три лучших варианта.")
+    face = [
+        {"dur": "0–3 с", "text": f"Селфи, лицо крупно, сразу говоришь хук: «{hook}»"},
+        {"dur": "3–8 с", "text": f"Вставка: запись экрана с карточкой тура — {cooked}. Голос продолжается."},
+        {"dur": "8–14 с", "text": "Снова селфи: что входит в цену — перелёт, отель, трансфер, страховка."},
+        {"dur": "14–18 с", "text": "Селфи, смотришь в камеру: «Пиши в личку направление и даты — пришлю 3 варианта»."},
+    ]
+    vo = [
+        {"dur": "0–3 с", "text": "Фото отеля из подборки на весь экран, крупная цена сверху. Голос: хук."},
+        {"dur": "3–8 с", "text": f"Запись экрана: листаешь карточку тура — {cooked}."},
+        {"dur": "8–14 с", "text": "Листаешь 3–4 фото отеля: пляж, номер, бассейн (из подборки, сама не снимаешь)."},
+        {"dur": "14–18 с", "text": "Экран с твоим профилем и кнопкой «Написать». Голос: призыв."},
+    ]
+    faceless = [
+        {"dur": "0–3 с", "text": f"Фото отеля + надпись: «{loc} — {price_ph}»."},
+        {"dur": "3–8 с", "text": "Карточка тура + надпись: «Перелёт + отель + трансфер»."},
+        {"dur": "8–14 с", "text": "2–3 фото отеля подряд + надпись: «Цена держится 1–2 дня»."},
+        {"dur": "14–18 с", "text": "Фон + надпись: «Пиши в личку: направление и даты»."},
+    ]
     return {
         "title": f"{loc}: сколько это стоит на самом деле",
-        "hook": f"«{loc} — {price_ph}. Это не опечатка».",
-        "trigger": "Устала от цен «от 30 тысяч» и мелкого шрифта в описании — вот честная цена на сегодня.",
-        "shots": [
-            {"dur": "0–3 с", "text": "Селфи-видео, лицо крупно, говоришь хук. Ничего снимать вокруг не нужно."},
-            {"dur": "3–8 с", "text": f"Скринкаст карточки тура: {cooked}. Зажми экран и покажи цену и отель."},
-            {"dur": "8–14 с", "text": "Снова селфи: что включено — перелёт, отель, трансфер, страховка, багаж по тарифу."},
-            {"dur": "14–18 с", "text": "Селфи: «Мест по этой цене мало — пиши „хочу“ в личку, подберу под твои даты»."},
-        ],
-        "onscreen": f"{loc} | {price_ph} | пиши «хочу» в личку",
-        "voice": (f"{loc} — {price_ph}. {short}. {nights} {meal}. Включено: перелёт, отель, "
-                  f"трансфер и страховка. Цена такая не каждый день — пиши «хочу» в личку, "
-                  f"подберу под твои даты."),
-        "caption": (f"Если собиралась на море в этом сезоне — посмотри цену 👀\n\n"
+        "hook": f"«{hook}»",
+        "trigger": "Цены «от 30 тысяч» с мелким шрифтом надоели — тут честная цена и что в неё входит.",
+        "shots": face,
+        "onscreen": f"{loc} — {price_ph} | Перелёт + отель + трансфер | Цена держится 1–2 дня | Пиши в личку",
+        "voice": re.sub(r"\s+", " ", voice).strip(),
+        "caption": (f"Если собиралась на море в этом сезоне — сохрани и посмотри цену 👀\n\n"
                     f"{cooked}\n\nВключено: перелёт, отель, трансфер, страховка (багаж — по тарифу).\n"
-                    f"Мест по этой цене немного. Пиши «хочу» в личку — подберу под твои даты 💌"),
+                    f"Цены на такие туры меняются каждый день. Напиши в личку направление "
+                    f"и даты — пришлю 3 варианта под твой бюджет 💌"),
         "hashtags": "#море #горящиеТуры #отпуск #путешествия #туризм #отдых #кудапоехать #путёвки",
+        "formats": {
+            "face": {"shots": face, "onscreen": ""},
+            "voice": {"shots": vo, "onscreen": ""},
+            "faceless": {"shots": faceless, "onscreen": ""},
+        },
     }
 
 
+def _shot_lines(shots):
+    lines = []
+    for i, s in enumerate(shots or [], 1):
+        dur = (s.get("dur") or "").strip()
+        lines.append(f"{i}. " + (f"<b>{dur}</b> " if dur else "") + (s.get("text") or "").strip())
+    return lines
+
+
 def format_reel_script(d, duration=18):
-    """Красивый текст сценария для Telegram."""
+    """Сценарий для Telegram: хук, готовый текст озвучки, текст на экране,
+    раскадровка в трёх форматах, описание и хэштеги."""
     if not d:
         return ""
-    for k in ("title", "hook", "trigger"):
+    fb = reel_script_fallback()
+    for k in ("title", "hook", "trigger", "voice"):
         if not d.get(k):
-            fb = reel_script_fallback()
             d[k] = fb[k]
     if not d.get("shots"):
-        d["shots"] = reel_script_fallback()["shots"]
+        d["shots"] = fb["shots"]
+    formats = d.get("formats") or {}
+    filled = {}
+    for key, _, _ in REEL_FORMATS:
+        sh = (formats.get(key) or {}).get("shots") or []
+        if not sh:
+            sh = d["shots"] if key == "face" else fb["formats"][key]["shots"]
+        filled[key] = {"shots": sh, "onscreen": (formats.get(key) or {}).get("onscreen", "")}
     lines = [f"🎬 <b>СЦЕНАРИЙ REELS · {duration} сек</b>",
              f"📌 <b>Заголовок:</b> {d.get('title', '')}",
              f"⚡️ <b>Хук (0–3 с):</b> {d.get('hook', '')}",
              f"🔥 <b>Триггер:</b> {d.get('trigger', '')}",
              "",
-             "<b>🎥 Кадры</b>"]
-    for i, s in enumerate(d.get("shots") or [], 1):
-        dur = (s.get("dur") or "").strip()
-        lines.append(f"{i}. " + (f"<b>{dur}</b> " if dur else "")
-                     + (s.get("text") or "").strip())
+             f"🎙 <b>Что сказать — готовый текст озвучки:</b>\n{d['voice']}"]
     if d.get("onscreen"):
         lines += ["", f"💬 <b>Текст на экране:</b> {d['onscreen']}"]
-    if d.get("voice"):
-        lines += [f"🎙 <b>Что сказать:</b> {d['voice']}"]
+    lines += ["", "<b>🎥 Кадры — выбери формат</b>"]
+    for key, title, _ in REEL_FORMATS:
+        lines += ["", f"<b>{title}</b>"] + _shot_lines(filled[key]["shots"])
+        if filled[key]["onscreen"]:
+            lines.append(f"💬 {filled[key]['onscreen']}")
     if d.get("caption"):
         lines += ["", f"📝 <b>Подпись к ролику</b>\n{d['caption']}"]
     if d.get("hashtags"):
         lines += ["", d["hashtags"]]
-    lines += ["", "📲 Снимаешь на телефон: селфи-видео + скринкаст. Никаких съёмок в отеле."]
+    lines += ["", "📲 Всё снимается на телефон за 5 минут: селфи, запись экрана, фото из подборки. "
+                  "Вариант 3 — просто фото + надписи + трендовый звук."]
     return "\n".join(lines)
 
 
@@ -253,7 +346,7 @@ POST_IDEAS_BANK = {
         ("Как выбрать отель по отзывам", "3 признака хорошего отеля"),
         ("Стамбул за 2 дня: маршрут", "что успеть, где жить, что попробовать"),
         ("Виза в ОАЭ: что нужно в этом году", "документы, сроки, нюансы"),
-        ("С детьми на море: что важно в отеле", "питание, бассейн, анимация, пляж"),
+        ("С детьми на море: что я проверяю в отеле", "вход в море, всё включено или нет, бассейны по возрасту, клуб, няня, тень"),
     ],
     "selling": [
         ("Тур дня: цена и что входит", "карточка тура + призыв в личку"),
@@ -356,6 +449,175 @@ def format_post_ideas(items, title="📝 Идеи постов"):
             lines.append(f"   {about}")
     lines += ["", "Напиши <b>номер</b> идеи (например <b>2</b>) — сделаю готовый пост для Instagram и Telegram 📱"]
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# Пост по теме: Telegram + Instagram-пост + Instagram-карусель (по слайдам)
+# --------------------------------------------------------------------------
+
+POST_PARTS = [
+    ("tg", "✈️ TELEGRAM", r"telegram|телеграм|тг"),
+    ("ig", "📱 INSTAGRAM — ПОСТ", r"instagram\s*[—\-–:]?\s*пост|инстаграм\s*[—\-–:]?\s*пост|instagram|инстаграм|инста"),
+    ("carousel", "🖼 INSTAGRAM — КАРУСЕЛЬ", r"(?:instagram\s*[—\-–:]?\s*)?карусель"),
+    ("hashtags", "#️⃣ ХЭШТЕГИ", r"хэштеги|хештеги"),
+]
+
+_POST_HEAD_RE = re.compile(
+    r"^\s*(?:[^\wА-Яа-яЁё]{0,6})\s*(?P<name>instagram\s*[—\-–:]?\s*карусель|инстаграм\s*[—\-–:]?\s*карусель|"
+    r"карусель(?:\s+для\s+instagram)?|instagram\s*[—\-–:]?\s*пост|инстаграм\s*[—\-–:]?\s*пост|"
+    r"instagram|инстаграм|telegram|телеграм|хэштеги|хештеги)\s*(?:\([^)]*\))?\s*:?\s*$",
+    re.IGNORECASE)
+
+
+def post_messages(topic, mode="new", prev=""):
+    """Промпт развёрнутого поста: отдельно Telegram, Instagram-пост и карусель по слайдам."""
+    user = [f"Тема: {topic}"]
+    if mode == "more":
+        user.append("Сделай ДРУГОЙ вариант: другой крючок, другая подача, другие примеры. "
+                    "Прошлый не повторяй.")
+        if prev:
+            user.append("Прошлый вариант (не копируй):\n" + prev[:2000])
+    elif mode == "short":
+        user.append("Сделай короче: Telegram 500–700 знаков, Instagram 700–900 знаков, "
+                    "карусель 4 слайда. Крючок и пользу сохрани.")
+        if prev:
+            user.append("Прошлый текст:\n" + prev[:3000])
+    user.append(
+        "Напиши РАЗВЁРНУТЫЙ полезный контент — так, чтобы его сохраняли и пересылали. "
+        "Конкретика: цифры, названия, действия, ошибки и как их избежать. Без воды. "
+        "Цены, даты и отели не выдумывай — если нужны, пиши [ЦЕНА] или «цена по запросу».\n"
+        "Каждая часть — польза или триггер + понятный призыв с конкретным действием "
+        "(например «Напиши в личку слово „море“ и даты — пришлю 3 отеля»). "
+        "Призывы «хочу так же», «пиши мне» и непонятные подписи внизу — нельзя. "
+        "Ссылки не вставляй.\n\n"
+        "Формат ответа строго такой, без markdown:\n\n"
+        "✈️ TELEGRAM\n"
+        "<пост 1000–1600 знаков: первая строка — крючок, дальше 4–6 коротких абзацев или "
+        "список с эмодзи-маркерами, в конце призыв>\n\n"
+        "📱 INSTAGRAM — ПОСТ\n"
+        "<пост 1300–2000 знаков: крючок в первой строке (видна в ленте), личная история или "
+        "разбор, 5–7 абзацев по 1–3 предложения, в конце вопрос подписчикам и призыв>\n\n"
+        "🖼 INSTAGRAM — КАРУСЕЛЬ\n"
+        "СЛАЙД 1: обложка — крупный заголовок-крючок до 8 слов\n"
+        "СЛАЙД 2: заголовок слайда\n- пункт\n- пункт\n- пункт\n"
+        "СЛАЙД 3: ...\nСЛАЙД 4: ...\nСЛАЙД 5: ...\nСЛАЙД 6: ...\n"
+        "СЛАЙД 7: финал — что сделать: призыв + что ты пришлёшь в ответ\n"
+        "ПОДПИСЬ: подпись под карусель 400–700 знаков\n\n"
+        "#️⃣ ХЭШТЕГИ\n<10–14 хэштегов через пробел>")
+    return [{"role": "system", "content": VOICE},
+            {"role": "user", "content": "\n".join(user)}]
+
+
+def _post_head_key(name):
+    n = name.lower()
+    if "карус" in n:
+        return "carousel"
+    if n.startswith(("хэшт", "хешт")):
+        return "hashtags"
+    if n.startswith(("telegram", "телеграм")):
+        return "tg"
+    return "ig"
+
+
+def parse_post(text):
+    """Ответ ИИ → {tg, ig, carousel_text, slides:[{head, items}], carousel_caption, hashtags}."""
+    res = {"tg": "", "ig": "", "carousel_text": "", "slides": [], "carousel_caption": "",
+           "hashtags": ""}
+    blocks = {}
+    cur = None
+    for raw in (text or "").replace("**", "").splitlines():
+        m = _POST_HEAD_RE.match(raw)
+        if m:
+            cur = _post_head_key(m.group("name"))
+            blocks.setdefault(cur, [])
+            continue
+        if cur is not None:
+            blocks[cur].append(raw.rstrip())
+    for k in ("tg", "ig", "hashtags"):
+        res[k] = "\n".join(blocks.get(k) or []).strip()
+    car = "\n".join(blocks.get("carousel") or []).strip()
+    res["carousel_text"] = car
+    cur_slide = None
+    cap = []
+    in_cap = False
+    for raw in car.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        sm = re.match(r"^\s*слайд\s*(\d+)\s*[:.\-—]\s*(.*)$", line, re.IGNORECASE)
+        if sm:
+            in_cap = False
+            cur_slide = {"head": sm.group(2).strip(), "items": []}
+            res["slides"].append(cur_slide)
+            continue
+        cm = re.match(r"^\s*подпись\s*[:—\-]\s*(.*)$", line, re.IGNORECASE)
+        if cm:
+            in_cap = True
+            cur_slide = None
+            cap.append(cm.group(1))
+            continue
+        if in_cap:
+            cap.append(line)
+        elif cur_slide is not None:
+            item = line.lstrip("-•–—*· ").strip()
+            if item:
+                cur_slide["items"].append(item)
+    res["carousel_caption"] = " ".join(x.strip() for x in cap if x.strip()).strip()
+    # хэштеги иногда прилипают к концу последнего блока
+    if not res["hashtags"]:
+        for k in ("ig", "tg"):
+            tags = re.findall(r"#[\wА-Яа-яЁё]+", res[k].splitlines()[-1] if res[k] else "")
+            if len(tags) >= 4:
+                res["hashtags"] = " ".join(tags)
+                res[k] = "\n".join(res[k].splitlines()[:-1]).strip()
+                break
+    return res
+
+
+def post_is_ok(p):
+    """Хватает ли ответа ИИ: обе части поста не короче пары абзацев."""
+    return bool(p) and len(p.get("tg") or "") >= 250 and len(p.get("ig") or "") >= 300
+
+
+def post_carousel_data(p, topic=""):
+    """Карусель из поста → данные для carousel.render_info_carousel."""
+    slides = list(p.get("slides") or [])
+    title = topic
+    if slides and not slides[0]["items"]:
+        title = re.sub(r"^обложка\s*[—\-:]\s*", "", slides[0]["head"], flags=re.I) or topic
+        slides = slides[1:]
+    cta_head, cta_bullets = "ПИШИ В ЛИЧКУ", []
+    if slides and re.match(r"^(финал|призыв|что сделать)", slides[-1]["head"], re.I):
+        last = slides.pop()
+        rest = re.sub(r"^(финал|призыв|что сделать)\s*[—\-:]?\s*", "", last["head"], flags=re.I)
+        cta_bullets = (last["items"] or ([rest] if rest else []))[:3]
+    body = [s for s in slides if s["items"]][:6]
+    return {"title": title.strip()[:70], "subtitle": "", "kicker": "РАЗБОР",
+            "slides": [{"head": s["head"][:60], "items": s["items"][:4], "note": ""} for s in body],
+            "cta_head": cta_head, "cta_bullets": cta_bullets or None,
+            "cta": "Пиши в личку"}
+
+
+def format_post(p):
+    """Три сообщения для Telegram: [tg, ig, carousel]."""
+    tags = (p.get("hashtags") or "").strip()
+    out = []
+    if p.get("tg"):
+        out.append("✈️ TELEGRAM\n\n" + p["tg"].strip())
+    if p.get("ig"):
+        out.append("📱 INSTAGRAM — ПОСТ\n\n" + p["ig"].strip() + (("\n\n" + tags) if tags else ""))
+    if p.get("slides"):
+        lines = ["🖼 INSTAGRAM — КАРУСЕЛЬ (текст по слайдам)", ""]
+        for i, s in enumerate(p["slides"], 1):
+            lines.append(f"Слайд {i}: {s['head']}")
+            lines += [f"• {x}" for x in s["items"]]
+            lines.append("")
+        if p.get("carousel_caption"):
+            lines += ["Подпись к карусели:", p["carousel_caption"]]
+            if tags:
+                lines += ["", tags]
+        out.append("\n".join(lines).strip())
+    return out
 
 
 def post_fallback(topic=""):
@@ -553,43 +815,76 @@ ISTANBUL = {
 }
 
 
-# Отель с детьми — готовая карусель, если ИИ молчит (или выдал общие слова)
+# Отель с детьми — готовая карусель, если ИИ молчит (или выдал общие слова).
+# Только то, что турагент реально проверяет: море, питание, бассейны, клуб,
+# анимация, няня, тень. Детское меню и номер — «уточню у туроператора».
 FAMILY = {
     "title": "Отель с детьми: что важно",
-    "subtitle": "5 вещей, из-за которых портится отпуск",
+    "subtitle": "7 вещей, которые я проверяю до брони",
     "kicker": "РОДИТЕЛЯМ",
     "slides": [
-        {"head": "Отель: смотри 3 вещи", "items": [
-            "Пляж: песок, а не вход по колено",
+        {"head": "Море и пляж", "items": [
+            "Вход в море: песок и пологий",
+            "Рифы или понтон — малышам неудобно",
+            "Тень и зонтики на пляже — бесплатно?"], "note": "Покажу фото пляжа из описания отеля"},
+        {"head": "Бассейны и питание", "items": [
+            "Детский бассейн — для какого возраста",
+            "Навесы и тень у бассейна",
+            "Питание: всё включено или только завтраки"], "note": "Детское меню — уточню у туроператора"},
+        {"head": "Клуб, анимация, няня", "items": [
             "Детский клуб — с какого возраста",
-            "Лифт есть? С коляской важно"], "note": "Спроси у отеля фото детской зоны"},
-        {"head": "Номер: что просить", "items": [
-            "Две кровати или доп. место",
-            "Не первый этаж — у бассейна шумно",
-            "Балкон с замком — безопасность"], "note": "Пиши в брони: «с ребёнком, тихий номер»"},
+            "Анимация: дневная и мини-диско",
+            "Няня: есть ли и сколько стоит"], "note": "Номер и вид — уточню у туроператора"},
         {"head": "Самолёт: чем занять", "items": [
             "Мультики скачай заранее, без сети",
             "Наклейки, книжка, детские наушники",
-            "Леденцы на взлёт — чтобы не заложило уши",
-            "Планшет достаём только в полёте"], "note": "Вода и перекус — в ручную кладь"},
-        {"head": "Что взять с собой", "items": [
-            "Аптечка: жаропонижающее, антигистаминное",
-            "Крем SPF 50, панама, сменная футболка",
-            "Кружка, ложка, влажные салфетки",
-            "Второй купальник — сохнет долго"], "note": "Лекарства — в ручную кладь, не в чемодан"},
+            "Леденцы на взлёт — чтобы не заложило уши"], "note": "Вода и перекус — в ручную кладь"},
         {"head": "Документы на ребёнка", "items": [
             "Загранпаспорт у ребёнка свой",
             "Согласие второго родителя, если едет с одним",
-            "Свидетельство о рождении — копия",
             "Страховка с покрытием для детей"], "note": "Согласие делает нотариус, 1–2 дня"},
     ],
-    "cta_head": "ХОЧУ ОТЕЛЬ ДЛЯ ДЕТЕЙ",
-    "cta_bullets": ["Напиши «ребёнок» в личку",
-                    "Подберу отели с детским клубом",
-                    "Проверю пляж и вход в море",
-                    "Напомню про согласие и документы"],
+    "cta_head": "ПОДБЕРУ ОТЕЛЬ ДЛЯ ДЕТЕЙ",
+    "cta_bullets": ["Проверю вход в море и тень",
+                    "Найду бассейн и клуб по возрасту",
+                    "Остальное уточню у туроператора"],
     "cta": "Напиши «ребёнок» в личку",
 }
+
+# Обещания, которые турагент проверить не может, — в «детских» текстах их убираем
+KIDS_UNVERIFIABLE = (
+    (r"детск\w*\s+меню", "Детское меню"),
+    (r"тих\w*\s+номер", "Расположение номера"),
+    (r"перв\w*\s+этаж", "Расположение номера"),
+    (r"балкон\w*\s+с\s+замк", "Расположение номера"),
+    (r"вид\w*\s+из\s+номер", "Вид из номера"),
+    (r"располож\w*\s+номер", "Расположение номера"),
+)
+
+
+def kids_safe(text):
+    """Предложения с непроверяемыми обещаниями (детское меню, расположение номера)
+    заменяет на «… — уточню у туроператора»."""
+    t = text or ""
+    for pat, label in KIDS_UNVERIFIABLE:
+        def repl(m, label=label):
+            body = m.group(2)
+            if "уточн" in body.lower():
+                return m.group(0)
+            lead = re.match(r"^[\s\-•–—*\d.)]*", body).group(0)
+            return m.group(1) + lead + label + " — уточню у туроператора"
+        t = re.sub(r"(^|(?<=[.!?\n])\s*)([^.!?\n]*" + pat + r"[^.!?\n]*)", repl, t,
+                   flags=re.I | re.M)
+    return t
+
+
+def carousel_kids_safe(data):
+    """То же для карусели: пункты и примечания с непроверяемыми обещаниями переписываем."""
+    for sl in (data or {}).get("slides") or []:
+        sl["items"] = [kids_safe(x) for x in sl.get("items") or []]
+        if sl.get("note"):
+            sl["note"] = kids_safe(sl["note"])
+    return data
 
 
 def carousel_fallback(topic=""):

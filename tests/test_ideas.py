@@ -87,4 +87,35 @@ assert len(pf) == 7
 assert "Контент-план" in ideas.format_plan(pf)
 print("plan OK")
 assert ideas.parse_plan(pt, days=1).__len__() == 1
+# рилс: три формата + готовый текст озвучки
+t4 = ("ЗАГОЛОВОК: Анталья\nХУК (0–3 с): Анталья за 48 тысяч?\nТРИГГЕР: дорого\n"
+      "ГОТОВЫЙ ТЕКСТ ОЗВУЧКИ: Анталья за 48 тысяч. Пиши в личку.\n"
+      "ТЕКСТ НА ЭКРАНЕ: 48 000 | всё включено\n"
+      "ВАРИАНТ 1 — Я В КАДРЕ\nКАДР 1 (0–3 с): селфи\nКАДР 2 (3–8 с): экран\n"
+      "Вариант 2 — «Моя озвучка»\nКАДР 1 (0–3 с): фото отеля\n"
+      "### ВАРИАНТ 3: БЕЗ ЛИЦА И ГОЛОСА\nКАДР 1 (0–3 с): фото + надпись\n"
+      "ОПИСАНИЕ: подпись\nс призывом\nХЭШТЕГИ: #турция\n")
+d4 = ideas.parse_reel_script(t4)
+assert d4["voice"].startswith("Анталья за 48"), d4
+assert d4["caption"] == "подпись с призывом", d4
+assert d4["onscreen"] == "48 000 | всё включено", d4
+assert [len(d4["formats"][k]["shots"]) for k in ("face", "voice", "faceless")] == [2, 1, 1], d4["formats"]
+assert d4["shots"], d4
+s4 = re.sub(r"<[^>]+>", "", ideas.format_reel_script(d4))
+for need in ("я в кадре", "моя озвучка", "без лица и голоса", "готовый текст озвучки",
+             "Хук (0–3 с)", "Текст на экране", "Подпись к ролику"):
+    assert need in s4, need
+fb4 = ideas.reel_script_fallback("Турция", None)
+assert all(len(fb4["formats"][k]["shots"]) == 4 for k in ("face", "voice", "faceless"))
+assert len(fb4["voice"].split()) >= 30
+# старый ответ без вариантов: три формата всё равно показываем
+s5 = re.sub(r"<[^>]+>", "", ideas.format_reel_script(ideas.parse_reel_script(t)))
+assert "я в кадре" in s5 and "без лица и голоса" in s5
+print("reel 3 formats OK")
+
+# дети: непроверяемое -> «уточню у туроператора»
+ks = ideas.kids_safe("• Есть детское меню и тихий номер\n• Пологий вход в море")
+assert "уточню у туроператора" in ks and "Пологий вход" in ks, ks
+print("kids_safe OK")
+
 print("ALL OK")

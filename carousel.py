@@ -1208,11 +1208,12 @@ def slide_info_cta(head, bullets, cta, out_path, accent, seed=0, idx=0, mood="su
 
 def render_info_carousel(title, subtitle, slides, out_dir, palette="yellow",
                          kicker="", cta="Пиши в личку", cta_head=None,
-                         cta_bullets=None, moods=None):
-    """Инфо-карусель без отелей: обложка → слайды-списки → призыв."""
+                         cta_bullets=None, moods=None, shift=0):
+    """Инфо-карусель без отелей: обложка → слайды-списки → призыв.
+    shift — сдвиг подбора фонов (кнопка «Другие картинки»)."""
     os.makedirs(out_dir, exist_ok=True)
     accent = ACCENTS.get(palette, ACCENTS["yellow"])
-    seed = _crc(title, subtitle, "info")
+    seed = _crc(title, subtitle, "info") + shift * 11
     paths = []
     used = set()
     # для каждого слайда свой фон — фото не повторяются внутри одной карусели
