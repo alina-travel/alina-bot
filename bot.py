@@ -985,9 +985,53 @@ async def _send_reel_script(update, context, theme, facts="", duration=18, prev=
     ct["wait"] = "reel_variant"
     try:
         await context.bot.send_message(chat_id, html[:4000], parse_mode="HTML",
-                                       reply_markup=CONTENT_POST_KB)
+                                       reply_markup=_reel_variant_kb())
     except Exception:
-        await context.bot.send_message(chat_id, plain[:4000], reply_markup=CONTENT_POST_KB)
+        await context.bot.send_message(chat_id, plain[:4000], reply_markup=_reel_variant_kb())
+    await context.bot.send_message(chat_id, "👆 Выбери вариант кнопкой (или напиши 1, 2, 3).",
+                                   reply_markup=CONTENT_POST_KB)
+
+
+def _reel_variant_kb():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("1️⃣ Я в кадре", callback_data="rv|1"),
+         InlineKeyboardButton("2️⃣ Озвучка", callback_data="rv|2"),
+         InlineKeyboardButton("3️⃣ Без лица", callback_data="rv|3")],
+        [InlineKeyboardButton("🎙 Только текст озвучки", callback_data="rv|voice")]])
+
+
+async def _send_reel_part(context, chat_id, d, part, duration=18):
+    """Вариант 1/2/3 или только текст озвучки — из сохранённого сценария."""
+    if part == "voice":
+        v = (d.get("voice") or "").strip()
+        if not v:
+            v = " ".join(x for x in (d.get("hook"), d.get("trigger")) if x)
+        await context.bot.send_message(chat_id, "🎙 Текст озвучки — читай с экрана:")
+        await context.bot.send_message(chat_id, v[:4000] or "Текста озвучки нет — нажми «🔄 Ещё вариант».",
+                                       reply_markup=_reel_variant_kb())
+        return
+    html = ideas.format_reel_variant(d, int(part), duration)
+    try:
+        await context.bot.send_message(chat_id, html[:4000], parse_mode="HTML",
+                                       reply_markup=_reel_variant_kb())
+    except Exception:
+        await context.bot.send_message(chat_id, re.sub(r"<[^>]+>", "", html)[:4000],
+                                       reply_markup=_reel_variant_kb())
+
+
+async def reel_variant_cb(update, context):
+    q = update.callback_query
+    try:
+        await q.answer()
+    except Exception:
+        pass
+    ct = _ct_state(context)
+    if not ct.get("reel"):
+        await context.bot.send_message(q.message.chat_id,
+                                       "Сценарий устарел — попроси новый рилс 🙂")
+        return
+    await _send_reel_part(context, q.message.chat_id, ct["reel"], q.data.split("|", 1)[1],
+                          ct.get("duration") or 18)
 
 # ── выбор идеи из списка / тема поста ───────────────────────
 
@@ -1007,14 +1051,8 @@ async def ct_input(update, context):
     if wait == "reel_variant":
         m = re.match(r"^\s*(?:вариант|формат)?\s*№?\s*([123])\s*[.!)]?\s*$", text, re.I)
         if m and ct.get("reel"):
-            html = ideas.format_reel_variant(ct["reel"], int(m.group(1)),
-                                             ct.get("duration") or 18)
-            try:
-                await update.message.reply_text(html[:4000], parse_mode="HTML",
-                                                reply_markup=CONTENT_POST_KB)
-            except Exception:
-                await update.message.reply_text(re.sub(r"<[^>]+>", "", html)[:4000],
-                                                reply_markup=CONTENT_POST_KB)
+            await _send_reel_part(context, update.effective_chat.id, ct["reel"],
+                                  m.group(1), ct.get("duration") or 18)
             return
         ct["wait"] = False
         if len(text) >= 3:  # не номер — значит новая тема рилса
@@ -2641,6 +2679,7 @@ def main():
     app.add_handler(CallbackQueryHandler(ct_carousel_topic_cb, pattern=r"^ctc\|"))
     app.add_handler(CallbackQueryHandler(retry_cb, pattern=r"^retry\|"))
     app.add_handler(CallbackQueryHandler(pics_cb, pattern=r"^pics\|"))
+    app.add_handler(CallbackQueryHandler(reel_variant_cb, pattern=r"^rv\|"))
     app.add_handler(MessageHandler(filters.Regex(CANCEL_RE), cancel_plain))
     app.add_handler(MessageHandler(filters.Regex(NAV_RE), menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, ct_input))

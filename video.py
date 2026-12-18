@@ -78,7 +78,7 @@ def _pill(d, x, y, text, font, accent, pad_x=24, pad_y=14):
     return box[3]
 
 
-def overlay_cover(title, subtitle, accent, date_txt=""):
+def overlay_cover(title, subtitle, accent, date_txt="", price=0):
     ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(ov)
     d.rectangle([0, 0, W, H], fill=(8, 12, 20, 110))
@@ -97,6 +97,15 @@ def overlay_cover(title, subtitle, accent, date_txt=""):
     while d.textlength(sub, font=F(sub_f, 700)) > W - 140 and sub_f > 18:
         sub_f -= 2
     y = _pill(d, 40, y + 24, sub, F(sub_f, 700), accent) + 26
+    if price:
+        pt = f"ОТ {price:,} ₽".replace(",", " ")
+        pf = 72
+        while d.textlength(pt, font=F(pf, 800)) > W - 80 and pf > 40:
+            pf -= 4
+        d.text((40, y), pt, font=F(pf, 800), fill=accent)
+        y += int(pf * 1.1)
+        d.text((40, y), "НА ДВОИХ", font=F(26, 700), fill=WHITE)
+        y += 50
     for line in ["ТУРЫ 3–5*", "ПЕРЕЛЁТ + ОТЕЛЬ + ТРАНСФЕР", "СТРАХОВКА ВКЛЮЧЕНА"]:
         d.text((40, y), line, font=F(24, 600), fill=WHITE)
         y += 36
@@ -161,8 +170,11 @@ def plan_slides(groups, title, subtitle, accent, date_txt=""):
     groups = [g for g in (groups or []) if g.get("hotels")][:3]
     slides = []
     first_photo = ((groups[0].get("photo_hd") or groups[0].get("photo")) if groups else "") or ""
+    prices = [h.get("price") or 0 for g in groups for h in (g.get("hotels") or [])]
+    prices = [int(x) for x in prices if isinstance(x, (int, float)) and x > 0]
     slides.append({"kind": "cover", "photo": first_photo, "dur": 3.5,
-                   "overlay": overlay_cover(title, subtitle, accent, date_txt)})
+                   "overlay": overlay_cover(title, subtitle, accent, date_txt,
+                                            min(prices) if prices else 0)})
     for i, g in enumerate(groups):
         photo = g.get("photo_hd") or g.get("photo") or first_photo
         slides.append({"kind": "country", "photo": photo, "dur": 4.0,

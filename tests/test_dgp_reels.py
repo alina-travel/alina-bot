@@ -11,7 +11,7 @@ import ideas
 
 SRC = open(_os.path.join(ROOT, "bot.py"), encoding="utf-8").read()
 TREE = ast.parse(SRC)
-NAMES = {"digest_part_cb", "_digest_reel_brief", "_send_reel_script", "_reel_plain", "_is_kids", "_ai_failed", "_retry_kb",
+NAMES = {"digest_part_cb", "_digest_reel_brief", "_send_reel_script", "_reel_plain", "_is_kids", "_ai_failed", "_retry_kb", "_reel_variant_kb", "_send_reel_part", "reel_variant_cb",
          "_ct_state", "_split_parts", "_part_header_re", "_header_tail", "_part_fallback"}
 nodes = [n for n in TREE.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
          and n.name in NAMES]
