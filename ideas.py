@@ -73,12 +73,14 @@ REEL_FORMATS = [
 ]
 
 _FORMAT_RE = re.compile(
-    r"^\s*(?:[#🔹•\-–—]+|\d+[.)])?\s*(?:вариант|формат)\s*\d*\s*[:—\-.]*\s*[«\"]?"
-    r"(?P<name>" + "|".join(p for _, _, p in REEL_FORMATS) + r")",
+    r"^[^\wА-Яа-яЁё]*(?:вариант|формат)\s*(?P<num>[123])?[^\wА-Яа-яЁё]*"
+    r"(?P<name>" + "|".join(p for _, _, p in REEL_FORMATS) + r")?",
     re.IGNORECASE)
 
 
-def _format_key(name):
+def _format_key(name, num=None):
+    if not name and num:
+        return REEL_FORMATS[int(num) - 1][0]
     for key, _, pat in REEL_FORMATS:
         if re.match(pat, name, re.IGNORECASE):
             return key
@@ -169,9 +171,9 @@ def parse_reel_script(text):
         if not line.strip():
             continue
         fm = _FORMAT_RE.match(line)
-        if fm:
+        if fm and (fm.group("name") or fm.group("num")) and len(line) < 70:
             flush()
-            state["fmt"] = _format_key(fm.group("name"))
+            state["fmt"] = _format_key(fm.group("name") or "", fm.group("num"))
             continue
         m = _LABEL_RE.match(line)
         if m:
@@ -256,12 +258,52 @@ def _shot_lines(shots):
     return lines
 
 
+def _shots_from(d, key):
+    """Кадры формата по тексту самого сценария (хук, надписи) — без чужой темы."""
+    caps = [x.strip() for x in (d.get("onscreen") or "").split("|") if x.strip()]
+    caps = (caps + ["главное по теме", "что важно знать", "что проверить", "пиши в личку"])[:4]
+    hook = d.get("hook") or caps[0]
+    if key == "voice":
+        return [
+            {"dur": "0–3 с", "text": f"Фото по теме на весь экран, крупно: «{caps[0]}». Голос: «{hook}»"},
+            {"dur": "3–8 с", "text": f"Запись экрана (сайт отеля, карточка тура, переписка) + надпись «{caps[1]}»"},
+            {"dur": "8–14 с", "text": f"2–3 фото подряд + надпись «{caps[2]}». Голос читает текст озвучки"},
+            {"dur": "14–18 с", "text": f"Твой профиль, надпись «{caps[3]}». Голос: призыв"}]
+    return [
+        {"dur": "0–3 с", "text": f"Фото по теме + крупная надпись: «{hook}»"},
+        {"dur": "3–8 с", "text": f"Следующее фото + надпись «{caps[1]}»"},
+        {"dur": "8–14 с", "text": f"Ещё 1–2 фото + надпись «{caps[2]}»"},
+        {"dur": "14–18 с", "text": f"Финальная надпись «{caps[3]}» — под трендовый звук"}]
+
+
+def format_reel_variant(d, n, duration=18):
+    """Один формат крупно: «вариант 1/2/3»."""
+    key, title, _ = REEL_FORMATS[n - 1]
+    sh = ((d.get("formats") or {}).get(key) or {}).get("shots") or (
+        d.get("shots") if key == "face" else None) or _shots_from(d, key)
+    lines = [f"<b>{title}</b> · {duration} сек", "",
+             f"⚡️ <b>Хук:</b> {d.get('hook', '')}"]
+    if key != "faceless" and d.get("voice"):
+        lines += ["", f"🎙 <b>Текст — читай слово в слово:</b>\n{d['voice']}"]
+    lines += ["", "<b>🎥 Кадры</b>"] + _shot_lines(sh)
+    if d.get("onscreen"):
+        lines += ["", f"💬 <b>Текст на экране:</b> {d['onscreen']}"]
+    if d.get("caption"):
+        lines += ["", f"📝 <b>Описание</b>\n{d['caption']}"]
+    if d.get("hashtags"):
+        lines += ["", d["hashtags"]]
+    return "\n".join(lines)
+
+
 def format_reel_script(d, duration=18):
     """Сценарий для Telegram: хук, готовый текст озвучки, текст на экране,
     раскадровка в трёх форматах, описание и хэштеги."""
     if not d:
         return ""
     fb = reel_script_fallback()
+    if not d.get("voice") and d.get("hook"):
+        d["voice"] = " ".join(x for x in (d.get("hook"), d.get("trigger"),
+                                          "Напиши мне в личку — разберу твой вариант.") if x)
     for k in ("title", "hook", "trigger", "voice"):
         if not d.get(k):
             d[k] = fb[k]
@@ -272,7 +314,7 @@ def format_reel_script(d, duration=18):
     for key, _, _ in REEL_FORMATS:
         sh = (formats.get(key) or {}).get("shots") or []
         if not sh:
-            sh = d["shots"] if key == "face" else fb["formats"][key]["shots"]
+            sh = d["shots"] if key == "face" else _shots_from(d, key)
         filled[key] = {"shots": sh, "onscreen": (formats.get(key) or {}).get("onscreen", "")}
     lines = [f"🎬 <b>СЦЕНАРИЙ REELS · {duration} сек</b>",
              f"📌 <b>Заголовок:</b> {d.get('title', '')}",
@@ -292,7 +334,8 @@ def format_reel_script(d, duration=18):
     if d.get("hashtags"):
         lines += ["", d["hashtags"]]
     lines += ["", "📲 Всё снимается на телефон за 5 минут: селфи, запись экрана, фото из подборки. "
-                  "Вариант 3 — просто фото + надписи + трендовый звук."]
+                  "Вариант 3 — просто фото + надписи + трендовый звук.",
+              "", "👉 Напиши <b>1</b>, <b>2</b> или <b>3</b> — пришлю этот вариант отдельно, крупно."]
     return "\n".join(lines)
 
 

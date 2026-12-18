@@ -981,7 +981,8 @@ async def _send_reel_script(update, context, theme, facts="", duration=18, prev=
     ct["topic"] = theme
     ct["duration"] = duration
     ct["text"] = plain
-    ct["wait"] = False
+    ct["reel"] = d
+    ct["wait"] = "reel_variant"
     try:
         await context.bot.send_message(chat_id, html[:4000], parse_mode="HTML",
                                        reply_markup=CONTENT_POST_KB)
@@ -1003,6 +1004,26 @@ async def ct_input(update, context):
     if not wait:
         return
     text = (update.message.text or "").strip()
+    if wait == "reel_variant":
+        m = re.match(r"^\s*(?:вариант|формат)?\s*№?\s*([123])\s*[.!)]?\s*$", text, re.I)
+        if m and ct.get("reel"):
+            html = ideas.format_reel_variant(ct["reel"], int(m.group(1)),
+                                             ct.get("duration") or 18)
+            try:
+                await update.message.reply_text(html[:4000], parse_mode="HTML",
+                                                reply_markup=CONTENT_POST_KB)
+            except Exception:
+                await update.message.reply_text(re.sub(r"<[^>]+>", "", html)[:4000],
+                                                reply_markup=CONTENT_POST_KB)
+            return
+        ct["wait"] = False
+        if len(text) >= 3:  # не номер — значит новая тема рилса
+            await _send_reel_script(update, context, text)
+        else:
+            await update.message.reply_text("Напиши 1, 2 или 3 — пришлю этот вариант.",
+                                            reply_markup=CONTENT_POST_KB)
+            ct["wait"] = "reel_variant"
+        return
     if wait == "pick_reel":
         await _reel_pick(update, context, text)
         return
